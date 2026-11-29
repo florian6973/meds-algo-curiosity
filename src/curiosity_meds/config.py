@@ -58,10 +58,15 @@ class CuriosityConfig(NNConfig):
     mlp_ratio: int = 4
     context_length: int = 8192  # stage 1 (paper Sec. 3)
     # Stage 2 (paper Sec. 3.2): unscaled RoPE, context extended for extension_steps optimizer steps plus
-    # extension_epochs epochs. 0 steps and 0 epochs disable it.
+    # extension_epochs epochs. 0 steps and 0 epochs disable it. max_extension_epochs (routine) caps stage 2 at that
+    # many passes over the training windows: the paper's 1,000 steps are far below one pass of its corpus, but are
+    # dozens of passes over a cohort of tens of thousands of subjects. None applies the paper's count uncapped.
+    # Stage 2 runs micro-batches of batch_size x context_length / extended_context_length sequences (at least
+    # one), so a micro-batch holds as many tokens as in stage 1; gradient accumulation keeps sequences_per_step.
     extended_context_length: int = 16384
     extension_steps: int = 1000
     extension_epochs: float = 1.5
+    max_extension_epochs: float | None = 3.0
 
     # Pretraining (stage 1): batch 512 sequences, cosine schedule with 10x decay (0226 paper); rest routine.
     sequences_per_step: int = 512
@@ -71,6 +76,10 @@ class CuriosityConfig(NNConfig):
     final_lr_ratio: float = 0.1
     gradient_clip: float = 1.0
     device: str = "auto"
+    # Optional directory for the stage-1 checkpoint (model, optimizer, history), so a failure in stage 2 or after
+    # it does not repeat stage 1. A later run reuses it when the training and tuning tokens, the seed and every
+    # stage-1 setting match (batch_size excluded: gradient accumulation keeps the same optimizer steps). None: off.
+    checkpoint_dir: Path | None = None
 
     # Generation: 100 futures (chosen by Florent; the paper uses 20-80 per task, 60 for 365-day mortality, Sec. 4.1),
     # up to 4,000 tokens and four retries (the paper's 365-day mortality setting).
@@ -123,6 +132,8 @@ class CuriosityConfig(NNConfig):
             raise ValueError("extended_context_length must be at least context_length")
         if self.extension_steps < 0 or self.extension_epochs < 0:
             raise ValueError("extension_steps and extension_epochs must be nonnegative")
+        if self.max_extension_epochs is not None and self.max_extension_epochs <= 0:
+            raise ValueError("max_extension_epochs must be positive or None")
         if self.generation_context <= self.max_new_tokens:
             raise ValueError("the generation context must exceed max_new_tokens to leave room for the prompt")
         if self.downsample_hours is not None and self.downsample_hours <= 0:

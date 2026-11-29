@@ -7,6 +7,7 @@ import random
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 from statistics import NormalDist
 
 import numpy as np
@@ -272,6 +273,55 @@ def test_optimizer_batching_and_context_extension_reach_training(monkeypatch):
     windows = int(np.ceil(4 * 30 / 16))  # 4 subjects of 30 tokens (each starting with BOS), packed in 16-token windows
     assert [s[0] for s in stage1] == [2] * (windows // 2) and summary["optimizer_steps"] == int(np.ceil(windows / 4))
     assert summary["extension"]["optimizer_steps"] == 3 and any(s[1] == 32 for s in shapes)
+    # Stage 2 keeps stage 1's tokens per micro-batch: 2 x 16 tokens -> 1 x 32.
+    assert {s[0] for s in shapes if s[1] == 32} == {1} and summary["extension"]["micro_batch"] == 1
+
+
+def _tiny(**overrides):
+    values = dict(capacity=1 / 12, num_layers=1, batch_size=2, sequences_per_step=4, context_length=16,
+                  extended_context_length=32, extension_steps=100, extension_epochs=0.0, max_new_tokens=4,
+                  max_epochs=2, device="cpu")
+    return CuriosityConfig(**{**values, **overrides})
+
+
+def test_stage_2_is_capped_at_max_extension_epochs():
+    sequences = [np.arange(1, 31) % 9 + 1 for _ in range(4)]  # 120 tokens: 4 windows of 32, one optimizer step a pass
+    _, capped = _model.pretrain(sequences, [], _tiny(max_extension_epochs=2.0), 10, 0, seed=0)
+    assert capped["extension"]["optimizer_steps"] == 2 and capped["extension"]["planned_optimizer_steps"] == 100
+    _, paper = _model.pretrain(sequences, [], _tiny(extension_steps=5, max_extension_epochs=None), 10, 0, seed=0)
+    assert paper["extension"]["optimizer_steps"] == 5
+    with pytest.raises(ValueError, match="max_extension_epochs"):
+        _tiny(max_extension_epochs=0.0)
+
+
+def test_stage_1_checkpoint_is_reused_only_for_the_same_stage_1(tmp_path, caplog):
+    train = [np.arange(1, 31) % 9 + 1 for _ in range(4)]
+    tuning = [np.arange(2, 20) % 9 + 1 for _ in range(2)]
+    config = _tiny(extension_steps=1, checkpoint_dir=tmp_path)
+    first_model, first = _model.pretrain(train, tuning, config, 10, 0, seed=0)
+    assert first["stage1_checkpoint"]["reused"] is False and len(list(tmp_path.glob("stage1-*.pt"))) == 1
+    # A smaller micro-batch (e.g. after a GPU out-of-memory error) or another stage 2 reuses stage 1.
+    with caplog.at_level("INFO", logger="curiosity_meds._model"):
+        _, again = _model.pretrain(train, tuning, _tiny(extension_steps=2, batch_size=1, checkpoint_dir=tmp_path), 10, 0, seed=0)
+    assert again["stage1_checkpoint"] == {"path": first["stage1_checkpoint"]["path"], "reused": True}
+    assert again["history"] == first["history"] and again["optimizer_steps"] == first["optimizer_steps"]
+    assert "stage 1: reusing checkpoint" in caplog.text and "stage 2: context 32" in caplog.text
+    # Other stage-1 settings, seeds or data train stage 1 again.
+    for other, seed, data in ((_tiny(learning_rate=1e-3, checkpoint_dir=tmp_path), 0, train), (config, 1, train),
+                              (config, 0, train[:3])):
+        assert _model.pretrain(data, tuning, other, 10, 0, seed=seed)[1]["stage1_checkpoint"]["reused"] is False
+    assert len(list(tmp_path.glob("stage1-*.pt"))) == 4
+
+
+def test_pretraining_streams_aggregate_progress(caplog):
+    sequences = [np.arange(1, 31) % 9 + 1 for _ in range(4)]
+    with caplog.at_level("INFO", logger="curiosity_meds._model"):
+        _model.pretrain(sequences, sequences[:2], _tiny(extension_steps=1), 10, 0, seed=0)
+    text = caplog.text
+    for line in ("pretraining on cpu:", "stage 1: context 16, up to 2 epochs", "stage 1 epoch 1/2: step 1/",
+                 "stage 1 epoch 1/2: train loss", "tuning loss", "stage 1 done: keeping the epoch",
+                 "stage 2: context 32, 1 optimizer steps", "stage 2 done: 1 optimizer steps"):
+        assert line in text, line
 
 
 def test_generation_stops_at_horizon_or_stop_token():
@@ -449,3 +499,21 @@ def _saved(vocabulary):
     path = Path(tempfile.mkdtemp()) / "vocabulary.json"
     vocabulary.save(path)
     return path
+
+
+def test_step_logs_report_progress_without_patient_data(signal_run):
+    """Every step logs aggregates only: no code, no prediction time or date, no subject_id column (guide: Progress
+    logging). Subject IDs of this fixture are small integers indistinguishable from counts; the code logs counts only."""
+    from .conftest import SIGNAL_LOGS
+
+    text = "\n".join(SIGNAL_LOGS)
+    for line in ("stage 1: context", "stage 2: context", "generating", "generation: 1/", "evaluating the task on",
+                 "predictions:"):
+        assert line in text, line
+    predictions = pl.read_parquet(signal_run.artifacts["predict_zero_shot_materialized"] / "predictions.parquet")
+    for when in predictions["prediction_time"].unique().to_list():
+        assert when.strftime("%Y-%m-%d") not in text
+    meds = pl.read_parquet(sorted((Path(signal_run.inputs["external_meds_dir"]) / "data").rglob("*.parquet")))
+    assert "subject_id" not in text
+    for code in meds["code"].unique().to_list():
+        assert code not in text or len(code) < 4, code

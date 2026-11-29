@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import logging
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +17,29 @@ import torch
 from .config import CuriosityConfig
 
 IGNORE = -100
+log = logging.getLogger(__name__)
+# Settings that do not affect stage 1, so a stage-1 checkpoint stays valid when they change.
+_NOT_STAGE_1 = {
+    "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_steps", "extension_epochs",
+    "max_extension_epochs", "n_samples", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
+    "fallback_probability",
+}
+
+
+class _Progress:
+    """Throttled progress lines for a phase of ``total`` optimizer steps: aggregates only (step, loss, rate)."""
+
+    def __init__(self, phase: str, total: int, sequences_per_step: int, every_seconds: float = 60.0):
+        self.phase, self.total, self.sequences_per_step, self.every = phase, total, sequences_per_step, every_seconds
+        self.start = self.last = time.monotonic()
+
+    def step(self, step: int, loss: float, lr: float) -> None:
+        now = time.monotonic()
+        if step not in (1, self.total) and now - self.last < self.every:
+            return
+        self.last, elapsed = now, now - self.start
+        log.info("%s: step %d/%d, train loss %.4f, lr %.2e, %.0f s elapsed, %.2f sequences/s", self.phase, step,
+                 self.total, loss, lr, elapsed, step * self.sequences_per_step / max(elapsed, 1e-9))
 
 
 def _device(config: CuriosityConfig) -> torch.device:
@@ -76,12 +102,43 @@ def _loss(model, batch: torch.Tensor, pad_id: int, device: torch.device) -> torc
         return model(input_ids=batch, labels=labels).loss
 
 
+def _micro_batch(config: CuriosityConfig, length: int) -> int:
+    """Sequences per micro-batch at ``length``: as many tokens as ``batch_size`` sequences of ``context_length``."""
+    return max(1, config.batch_size * config.context_length // length)
+
+
+def _accumulate(model, chunk: np.ndarray, micro: int, pad_id: int, device: torch.device) -> list[float]:
+    """Backward over one optimizer step's sequences in micro-batches; the gradient is their mean loss's."""
+    losses = []
+    for start in range(0, len(chunk), micro):
+        batch = chunk[start : start + micro]
+        loss = _loss(model, torch.from_numpy(batch), pad_id, device)
+        (loss * len(batch) / len(chunk)).backward()
+        losses.append(float(loss.detach()))
+    return losses
+
+
+def _stage1_key(config: CuriosityConfig, train, tuning, vocab_size: int, pad_id: int, seed: int) -> str:
+    """Identity of a stage-1 run: its settings, seed, vocabulary size and the training and tuning tokens."""
+    digest = hashlib.sha256()
+    settings = {k: v for k, v in config.to_dict().items() if k not in _NOT_STAGE_1}
+    digest.update(json.dumps([settings, seed, vocab_size, pad_id], sort_keys=True, default=str).encode())
+    for split in (train, tuning):
+        digest.update(len(split).to_bytes(8, "little"))
+        for sequence in split:
+            digest.update(len(sequence).to_bytes(8, "little"))
+            digest.update(np.ascontiguousarray(sequence, dtype=np.int64).tobytes())
+    return digest.hexdigest()
+
+
 @torch.no_grad()
-def _evaluate(model, windows: np.ndarray, config: CuriosityConfig, pad_id: int, device: torch.device) -> float:
+def _evaluate(model, windows: np.ndarray, config: CuriosityConfig, pad_id: int, device: torch.device,
+              micro: int | None = None) -> float:
     model.eval()
     total, count = 0.0, 0
-    for start in range(0, len(windows), config.batch_size):
-        batch = torch.from_numpy(windows[start : start + config.batch_size])
+    micro = micro or config.batch_size
+    for start in range(0, len(windows), micro):
+        batch = torch.from_numpy(windows[start : start + micro])
         tokens = int((batch[:, 1:] != pad_id).sum())
         total += float(_loss(model, batch, pad_id, device)) * tokens
         count += tokens
@@ -103,6 +160,8 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
     steps_per_epoch = max(1, math.ceil(windows_per_epoch / config.sequences_per_step))
     total_steps = steps_per_epoch * config.max_epochs
     warmup = int(config.warmup_fraction * total_steps)
+    log.info("pretraining on %s: %d parameters, %d training and %d tuning subjects, %d training tokens", device,
+             sum(p.numel() for p in model.parameters()), len(train), len(tuning), int(sum(len(s) for s in train)))
 
     def schedule(step: int) -> float:
         if step < warmup:
@@ -113,39 +172,74 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
     history, best, best_state, stale, step = [], math.inf, None, 0, 0
-    for epoch in range(config.max_epochs):
+    checkpoint, resumed = None, False
+    if config.checkpoint_dir is not None:
+        key = _stage1_key(config, train, tuning, vocab_size, pad_id, seed)
+        checkpoint = Path(config.checkpoint_dir) / f"stage1-{key[:32]}.pt"
+    if checkpoint is not None and checkpoint.is_file():
+        state = torch.load(checkpoint, map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        rng.bit_generator.state = state["rng"]
+        history, best, step = state["history"], state["best"], state["step"]
+        best_state, resumed = (True if state["kept_best"] else None), True
+        log.info("stage 1: reusing checkpoint %s (%d optimizer steps, %d epochs)", checkpoint, step, len(history))
+    else:
+        log.info("stage 1: context %d, up to %d epochs of %d optimizer steps (%d sequences each, micro-batch %d), "
+                 "early stopping after %d epochs without improvement", config.context_length, config.max_epochs,
+                 steps_per_epoch, config.sequences_per_step, config.batch_size, config.early_stopping_patience)
+    started = time.monotonic()
+    for epoch in range(0 if resumed else config.max_epochs):
         model.train()
         order = rng.permutation(len(train))
         windows = _pack([train[i] for i in order], pad_id, config.context_length)
         train_loss = []
-        for start in range(0, len(windows), config.sequences_per_step):
+        progress = _Progress(f"stage 1 epoch {epoch + 1}/{config.max_epochs}", math.ceil(len(windows) / config.sequences_per_step),
+                             config.sequences_per_step)
+        for i, start in enumerate(range(0, len(windows), config.sequences_per_step), 1):
             optimizer.zero_grad(set_to_none=True)
             chunk = windows[start : start + config.sequences_per_step]
-            for micro in range(0, len(chunk), config.batch_size):
-                loss = _loss(model, torch.from_numpy(chunk[micro : micro + config.batch_size]), pad_id, device)
-                (loss * len(chunk[micro : micro + config.batch_size]) / len(chunk)).backward()
-                train_loss.append(float(loss.detach()))
+            losses = _accumulate(model, chunk, config.batch_size, pad_id, device)
+            train_loss += losses
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.gradient_clip)
             optimizer.step()
             scheduler.step()
             step += 1
+            progress.step(i, float(np.mean(losses)), scheduler.get_last_lr()[0])
         tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device) if len(tuning_windows) else None
         history.append({"epoch": epoch, "step": step, "train_loss": float(np.mean(train_loss)), "tuning_loss": tuning_loss})
+        log.info("stage 1 epoch %d/%d: train loss %.4f, tuning loss %s, %.0f s elapsed", epoch + 1, config.max_epochs,
+                 history[-1]["train_loss"], "n/a" if tuning_loss is None else f"{tuning_loss:.4f}",
+                 time.monotonic() - started)
         if tuning_loss is None:
             continue
         if tuning_loss < best:
             best, best_state, stale = tuning_loss, copy.deepcopy(model.state_dict()), 0
+            log.info("stage 1: epoch %d is the best so far", epoch + 1)
         else:
             stale += 1
             if stale >= config.early_stopping_patience:
+                log.info("stage 1: stopping early after %d epochs without improvement", stale)
                 break
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    if not resumed:
+        if best_state is not None:
+            model.load_state_dict(best_state)
+            log.info("stage 1 done: keeping the epoch with tuning loss %.4f", best)
+        else:
+            log.info("stage 1 done: keeping the last epoch (no tuning data)")
+        if checkpoint is not None:
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            partial = checkpoint.with_suffix(".partial")
+            torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "rng": rng.bit_generator.state,
+                        "history": history, "best": best, "step": step, "kept_best": best_state is not None}, partial)
+            partial.replace(checkpoint)
+            log.info("stage 1: checkpoint saved to %s", checkpoint)
     extension = _extend(model, optimizer, train, tuning, config, pad_id, rng, device)
     summary = {
         "history": history,
         "optimizer_steps": step,
         "extension": extension,
+        "stage1_checkpoint": None if checkpoint is None else {"path": str(checkpoint), "reused": resumed},
         "best_tuning_loss": None if best_state is None else best,
         "parameters": sum(p.numel() for p in model.parameters()),
         "train_tokens_per_epoch": int(sum(len(s) for s in train)),
@@ -159,12 +253,21 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
     if not (config.extension_steps or config.extension_epochs):
         return None
     length = config.extended_context_length
+    lr = config.learning_rate * config.final_lr_ratio
     for group in optimizer.param_groups:
-        group["lr"] = config.learning_rate * config.final_lr_ratio
+        group["lr"] = lr
     windows_per_epoch = len(_pack(train, pad_id, length))
-    total = config.extension_steps + math.ceil(
-        config.extension_epochs * max(1, math.ceil(windows_per_epoch / config.sequences_per_step)))
+    steps_per_epoch = max(1, math.ceil(windows_per_epoch / config.sequences_per_step))
+    planned = config.extension_steps + math.ceil(config.extension_epochs * steps_per_epoch)
+    cap = None if config.max_extension_epochs is None else math.ceil(config.max_extension_epochs * steps_per_epoch)
+    total = planned if cap is None else min(planned, cap)
+    micro = _micro_batch(config, length)
+    log.info("stage 2: context %d, %d optimizer steps (%d planned, %s), %d optimizer steps per pass over the data, "
+             "micro-batch %d", length, total, planned,
+             "uncapped" if cap is None else f"capped at {config.max_extension_epochs} passes = {cap} steps",
+             steps_per_epoch, micro)
     step, losses = 0, []
+    progress = _Progress("stage 2", total, config.sequences_per_step)
     model.train()
     while step < total and windows_per_epoch:
         windows = _pack([train[i] for i in rng.permutation(len(train))], pad_id, length)
@@ -172,18 +275,18 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
             if step >= total:
                 break
             optimizer.zero_grad(set_to_none=True)
-            chunk = windows[start : start + config.sequences_per_step]
-            for micro in range(0, len(chunk), config.batch_size):
-                loss = _loss(model, torch.from_numpy(chunk[micro : micro + config.batch_size]), pad_id, device)
-                (loss * len(chunk[micro : micro + config.batch_size]) / len(chunk)).backward()
-                losses.append(float(loss.detach()))
+            step_losses = _accumulate(model, windows[start : start + config.sequences_per_step], micro, pad_id, device)
+            losses += step_losses
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.gradient_clip)
             optimizer.step()
             step += 1
+            progress.step(step, float(np.mean(step_losses)), lr)
     tuning_windows = _pack(tuning, pad_id, length)
-    tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device) if len(tuning_windows) else None
-    return {"context_length": length, "optimizer_steps": step, "train_loss": float(np.mean(losses)) if losses else None,
-            "tuning_loss": tuning_loss}
+    tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device, micro) if len(tuning_windows) else None
+    log.info("stage 2 done: %d optimizer steps, train loss %s, tuning loss %s", step,
+             "n/a" if not losses else f"{np.mean(losses):.4f}", "n/a" if tuning_loss is None else f"{tuning_loss:.4f}")
+    return {"context_length": length, "optimizer_steps": step, "planned_optimizer_steps": planned,
+            "micro_batch": micro, "train_loss": float(np.mean(losses)) if losses else None, "tuning_loss": tuning_loss}
 
 
 def key_seed(seed: int, subject_id: int, prediction_time_us: int) -> int:

@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import pytest
@@ -37,10 +38,32 @@ def profile(request):
     return request.param
 
 
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+
+SIGNAL_LOGS: list[str] = []
+
+
 @pytest.fixture(scope="session")
 def signal_run(tmp_path_factory):
-    """One real lifecycle on the synthetic ICU fixture, shared by the behavior and artifact tests."""
-    return run_e2e(tmp_path_factory.mktemp("signal"), profile="zero_shot_materialized")
+    """One real lifecycle on the synthetic ICU fixture, shared by the behavior and artifact tests. Its log lines
+    (every ``curiosity_meds`` record at INFO) are kept in ``SIGNAL_LOGS``."""
+    logger, handler = logging.getLogger("curiosity_meds"), _Records()
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        return run_e2e(tmp_path_factory.mktemp("signal"), profile="zero_shot_materialized")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        SIGNAL_LOGS[:] = handler.lines
 
 
 @pytest.fixture(scope="session")
