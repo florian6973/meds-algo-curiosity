@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import logging
+import os
 import sys
 from pathlib import Path
 
@@ -16,6 +18,20 @@ def _value(text: str):
         if text.startswith("[") and text.endswith("]"):
             return [_value(item.strip()) for item in text[1:-1].split(",") if item.strip()]
         return text
+
+
+def _configure_logging() -> None:
+    """Stream step progress to stderr, one flushed line per record, so it reaches the step log while running.
+
+    Core sends a step's stdout and stderr to ``logs/<step>.log`` (and, under SLURM, the job's output files) as they
+    are written. Python block-buffers ``print`` to a file, whereas a logging handler flushes every record.
+    ``LOG_LEVEL`` (default ``INFO``) sets the level. An existing configuration is kept.
+    """
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
 
 def main() -> None:
@@ -56,6 +72,7 @@ def main() -> None:
             if not key or key in arguments:
                 parser.error(f"Empty or duplicate argument {key!r}")
             arguments[key] = _value(value)
+        _configure_logging()
         repository.run(args.command, arguments, profile=profile)
     except (ValueError, TypeError, FileNotFoundError) as error:
         parser.error(str(error))

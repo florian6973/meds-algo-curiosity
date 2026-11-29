@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -21,6 +23,8 @@ from meds_algorithm.requests import (
 from . import _model
 from ._tokenizer import BOS, EOS, PAD, _token_seconds, _Vocabulary, load_hierarchy
 from .config import CuriosityConfig
+
+log = logging.getLogger(__name__)
 
 DATA_FORMAT, MODEL_FORMAT, TRAJECTORY_FORMAT = "curiosity-events/v2", "curiosity-qwen2/v2", "curiosity-trajectories/v2"
 PREDICTION_KEYS = ["subject_id", "prediction_time"]
@@ -234,17 +238,26 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
 
         subjects = read("subjects")
         missing = set(keys["subject_id"]) - set(subjects["subject_id"])
-        if missing:
-            raise ValueError(f"Subjects {sorted(missing)[:5]} are not in the prepared splits {list(request.index.splits)}")
+        if missing:  # a count, never subject IDs: messages reach logs
+            raise ValueError(f"{len(missing)} index subjects are not in the prepared splits {list(request.index.splits)}")
         prompts = vocabulary.sequences(read("events"), subjects, keys)
         events, samples = [], []
-        for subject_id, prediction_time, prompt in prompts.iter_rows():
+        log.info("generating %d futures for each of %d prediction times (%d subjects), up to %d tokens and %d attempts "
+                 "each, horizon %.0f days", config.n_samples, prompts.height, prompts["subject_id"].n_unique(),
+                 config.max_new_tokens, config.max_attempts, config.horizon_days)
+        started = last = time.monotonic()
+        for done, (subject_id, prediction_time, prompt) in enumerate(prompts.iter_rows(), 1):
             seed = _model.key_seed(request.execution.seed, subject_id, (prediction_time - _EPOCH) // timedelta(microseconds=1))
             draws = np.random.default_rng(seed)
             for sample, (tokens, reason) in enumerate(_model.generate(model, prompt, config, seed, token_seconds, stop_ids)):
                 decoded, clock, invalid = vocabulary.decode(tokens, prediction_time, draws.random(len(tokens)))
                 events.extend((subject_id, prediction_time, sample, *event) for event in decoded)
                 samples.append((subject_id, prediction_time, sample, reason, clock, len(tokens), invalid, len(prompt)))
+            now = time.monotonic()
+            if done in (1, prompts.height) or now - last >= 60:
+                last, elapsed = now, now - started
+                log.info("generation: %d/%d prediction times, %.0f s elapsed, %.1f s per prediction time, about %.0f s "
+                         "left", done, prompts.height, elapsed, elapsed / done, elapsed / done * (prompts.height - done))
         output = request.output.directory
         pl.DataFrame(events, orient="row", schema={
             "subject_id": pl.Int64, "prediction_time": pl.Datetime("us"), "sample": pl.Int32,
@@ -286,7 +299,10 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
             "subject_id", "time", "code", "numeric_value"
         )
         outcomes = []
+        log.info("evaluating the task on %d prediction times x %d futures", keys.height, self.config.n_samples)
         for start in range(0, keys.height, _KEYS_PER_CHUNK):
+            log.info("task evaluation: prediction times %d-%d of %d", start + 1, min(start + _KEYS_PER_CHUNK, keys.height),
+                     keys.height)
             chunk = keys.slice(start, _KEYS_PER_CHUNK)
             chunk_samples = samples.join(chunk, on=PREDICTION_KEYS, how="semi")
             real = (
@@ -307,6 +323,8 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                 .join(bounds, left_on=["pseudo_id", "prediction_time"], right_on=["subject_id", "prediction_time"], how="left")
             )
         per_key = _aggregate(pl.concat(outcomes), config.fallback_probability)
+        log.info("predictions: %d prediction times, %d without any resolved future (fallback %.2f)", per_key.height,
+                 per_key.filter(pl.col("resolved") == 0).height, config.fallback_probability)
         output = request.output.directory
         # meds-evaluation (MEDS-DEV) needs a decision as well as the probability: positive at 0.5 or more.
         per_key.select(
