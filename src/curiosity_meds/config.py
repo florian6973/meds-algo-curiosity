@@ -57,16 +57,16 @@ class CuriosityConfig(NNConfig):
     head_dim: int = 64
     mlp_ratio: int = 4
     context_length: int = 8192  # stage 1 (paper Sec. 3)
-    # Stage 2 (paper Sec. 3.2): unscaled RoPE, context extended for extension_steps optimizer steps plus
-    # extension_epochs epochs. 0 steps and 0 epochs disable it. max_extension_epochs (routine) caps stage 2 at that
-    # many passes over the training windows: the paper's 1,000 steps are far below one pass of its corpus, but are
-    # dozens of passes over a cohort of tens of thousands of subjects. None applies the paper's count uncapped.
-    # Stage 2 runs micro-batches of batch_size x context_length / extended_context_length sequences (at least
-    # one), so a micro-batch holds as many tokens as in stage 1; gradient accumulation keeps sequences_per_step.
+    # Stage 2 (paper Sec. 3.2): unscaled RoPE, context extended for "1,000 steps followed by 1.5 epochs over the
+    # dataset, processing an additional 435.6B tokens" of a 289B-token training split (Appendix B, Table 3). So the
+    # 1,000 steps were about 435.6 - 1.5 x 289 = 2B tokens, 0.007 of a pass; both parts are expressed in passes over
+    # the training windows, so stage 2 scales with the dataset: ceil((extension_warmup_epochs + extension_epochs) x
+    # optimizer steps per pass) steps. A fixed 1,000 steps would be dozens of passes over a small cohort. Both 0
+    # disable stage 2. Its micro-batch holds batch_size x context_length / extended_context_length sequences (at
+    # least one), as many tokens as in stage 1; gradient accumulation keeps sequences_per_step.
     extended_context_length: int = 16384
-    extension_steps: int = 1000
+    extension_warmup_epochs: float = 0.007
     extension_epochs: float = 1.5
-    max_extension_epochs: float | None = 3.0
 
     # Pretraining (stage 1): batch 512 sequences, cosine schedule with 10x decay (0226 paper); rest routine.
     sequences_per_step: int = 512
@@ -108,7 +108,7 @@ class CuriosityConfig(NNConfig):
     @property
     def generation_context(self) -> int:
         """Context available at inference: the extended length when stage 2 runs."""
-        return self.extended_context_length if self.extension_steps or self.extension_epochs else self.context_length
+        return self.extended_context_length if self.extension_warmup_epochs or self.extension_epochs else self.context_length
 
     def validate(self):
         super().validate()
@@ -130,10 +130,8 @@ class CuriosityConfig(NNConfig):
             raise ValueError("sequences_per_step must be a multiple of batch_size")
         if self.extended_context_length < self.context_length:
             raise ValueError("extended_context_length must be at least context_length")
-        if self.extension_steps < 0 or self.extension_epochs < 0:
-            raise ValueError("extension_steps and extension_epochs must be nonnegative")
-        if self.max_extension_epochs is not None and self.max_extension_epochs <= 0:
-            raise ValueError("max_extension_epochs must be positive or None")
+        if self.extension_warmup_epochs < 0 or self.extension_epochs < 0:
+            raise ValueError("extension_warmup_epochs and extension_epochs must be nonnegative")
         if self.generation_context <= self.max_new_tokens:
             raise ValueError("the generation context must exceed max_new_tokens to leave room for the prompt")
         if self.downsample_hours is not None and self.downsample_hours <= 0:

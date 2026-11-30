@@ -24,10 +24,10 @@ SIGNAL_CODE, CONTROL_CODE = "MEDICATION//START//SIGNAL_DRUG", "MEDICATION//START
 STEPS = ("preprocess_data", "pretrain", "infer_trajectories", "predict_zero_shot_materialized")
 
 # A two-head, two-layer Curiosity (capacity 2/12 of Curiosity-S) on CPU, with a short context and budget, and a
-# two-step stage 2 at twice the context.
+# short stage 2 (a twentieth of a pass) at twice the context.
 TEST_CONFIG = CuriosityConfig(
     capacity=2 / 12, num_layers=2, learning_rate=3e-3, batch_size=8, sequences_per_step=8, context_length=128,
-    extended_context_length=256, extension_steps=2, extension_epochs=0.0,
+    extended_context_length=256, extension_warmup_epochs=0.0, extension_epochs=0.05,
     max_epochs=25, early_stopping_patience=5, warmup_fraction=0.05, device="cpu",
     n_samples=8, max_new_tokens=48, max_attempts=3, horizon_days=60.0,
     min_bucket_observations=20,

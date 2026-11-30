@@ -244,7 +244,7 @@ def test_capacity_dropout_and_context_control_the_qwen2_architecture():
     wide = _model.build_model(CuriosityConfig(capacity=2.0, dropout=0.1), 100, 0).config
     assert (wide.hidden_size, wide.num_attention_heads, wide.attention_dropout) == (1536, 24, 0.1)
     assert CuriosityConfig(capacity=0.01).hidden_size == 64  # one head minimum
-    assert CuriosityConfig(extension_steps=0, extension_epochs=0).generation_context == 8192
+    assert CuriosityConfig(extension_warmup_epochs=0, extension_epochs=0).generation_context == 8192
     with pytest.raises(ValueError):
         CuriosityConfig(sequences_per_step=10, batch_size=4)
 
@@ -264,8 +264,8 @@ def test_optimizer_batching_and_context_extension_reach_training(monkeypatch):
     monkeypatch.setattr(_model.torch.optim, "AdamW", adamw)
     monkeypatch.setattr(_model, "_loss", loss)
     config = CuriosityConfig(capacity=1 / 12, num_layers=1, learning_rate=1e-3, weight_decay=0.05, batch_size=2,
-                             sequences_per_step=4, context_length=16, extended_context_length=32, extension_steps=3,
-                             extension_epochs=0.0, max_new_tokens=4, max_epochs=1, device="cpu")
+                             sequences_per_step=4, context_length=16, extended_context_length=32,
+                             extension_warmup_epochs=0.0, extension_epochs=3.0, max_new_tokens=4, max_epochs=1, device="cpu")
     sequences = [np.arange(1, 31) % 9 + 1 for _ in range(4)]
     _, summary = _model.pretrain(sequences, [], config, 10, 0, seed=0)
     assert seen == {"lr": 1e-3, "weight_decay": 0.05}
@@ -279,30 +279,33 @@ def test_optimizer_batching_and_context_extension_reach_training(monkeypatch):
 
 def _tiny(**overrides):
     values = dict(capacity=1 / 12, num_layers=1, batch_size=2, sequences_per_step=4, context_length=16,
-                  extended_context_length=32, extension_steps=100, extension_epochs=0.0, max_new_tokens=4,
+                  extended_context_length=32, extension_warmup_epochs=0.0, extension_epochs=1.0, max_new_tokens=4,
                   max_epochs=2, device="cpu")
     return CuriosityConfig(**{**values, **overrides})
 
 
-def test_stage_2_is_capped_at_max_extension_epochs():
-    sequences = [np.arange(1, 31) % 9 + 1 for _ in range(4)]  # 120 tokens: 4 windows of 32, one optimizer step a pass
-    _, capped = _model.pretrain(sequences, [], _tiny(max_extension_epochs=2.0), 10, 0, seed=0)
-    assert capped["extension"]["optimizer_steps"] == 2 and capped["extension"]["planned_optimizer_steps"] == 100
-    _, paper = _model.pretrain(sequences, [], _tiny(extension_steps=5, max_extension_epochs=None), 10, 0, seed=0)
-    assert paper["extension"]["optimizer_steps"] == 5
-    with pytest.raises(ValueError, match="max_extension_epochs"):
-        _tiny(max_extension_epochs=0.0)
+def test_stage_2_length_is_measured_in_passes_over_the_data():
+    small = [np.arange(1, 31) % 9 + 1 for _ in range(4)]  # 120 tokens: 4 windows of 32, one optimizer step a pass
+    large = small * 8  # 32 windows of 32: 8 optimizer steps a pass
+    for data, warmup, epochs, steps in ((small, 0.0, 2.0, 2), (large, 0.0, 1.5, 12), (large, 0.25, 1.5, 14),
+                                        (large, 0.007, 1.5, 13)):
+        _, summary = _model.pretrain(data, [], _tiny(extension_warmup_epochs=warmup, extension_epochs=epochs), 10, 0, 0)
+        assert summary["extension"]["optimizer_steps"] == steps, (len(data), warmup, epochs)
+    assert summary["extension"]["steps_per_pass"] == 8
+    assert CuriosityConfig().extension_warmup_epochs == 0.007 and CuriosityConfig().extension_epochs == 1.5
+    with pytest.raises(ValueError, match="extension_warmup_epochs"):
+        _tiny(extension_warmup_epochs=-0.1)
 
 
 def test_stage_1_checkpoint_is_reused_only_for_the_same_stage_1(tmp_path, caplog):
     train = [np.arange(1, 31) % 9 + 1 for _ in range(4)]
     tuning = [np.arange(2, 20) % 9 + 1 for _ in range(2)]
-    config = _tiny(extension_steps=1, checkpoint_dir=tmp_path)
+    config = _tiny(checkpoint_dir=tmp_path)
     first_model, first = _model.pretrain(train, tuning, config, 10, 0, seed=0)
     assert first["stage1_checkpoint"]["reused"] is False and len(list(tmp_path.glob("stage1-*.pt"))) == 1
     # A smaller micro-batch (e.g. after a GPU out-of-memory error) or another stage 2 reuses stage 1.
     with caplog.at_level("INFO", logger="curiosity_meds._model"):
-        _, again = _model.pretrain(train, tuning, _tiny(extension_steps=2, batch_size=1, checkpoint_dir=tmp_path), 10, 0, seed=0)
+        _, again = _model.pretrain(train, tuning, _tiny(extension_epochs=2.0, batch_size=1, checkpoint_dir=tmp_path), 10, 0, seed=0)
     assert again["stage1_checkpoint"] == {"path": first["stage1_checkpoint"]["path"], "reused": True}
     assert again["history"] == first["history"] and again["optimizer_steps"] == first["optimizer_steps"]
     assert "stage 1: reusing checkpoint" in caplog.text and "stage 2: context 32" in caplog.text
@@ -316,16 +319,16 @@ def test_stage_1_checkpoint_is_reused_only_for_the_same_stage_1(tmp_path, caplog
 def test_pretraining_streams_aggregate_progress(caplog):
     sequences = [np.arange(1, 31) % 9 + 1 for _ in range(4)]
     with caplog.at_level("INFO", logger="curiosity_meds._model"):
-        _model.pretrain(sequences, sequences[:2], _tiny(extension_steps=1), 10, 0, seed=0)
+        _model.pretrain(sequences, sequences[:2], _tiny(), 10, 0, seed=0)
     text = caplog.text
     for line in ("pretraining on cpu:", "stage 1: context 16, up to 2 epochs", "stage 1 epoch 1/2: step 1/",
                  "stage 1 epoch 1/2: train loss", "tuning loss", "stage 1 done: keeping the epoch",
-                 "stage 2: context 32, 1 optimizer steps", "stage 2 done: 1 optimizer steps"):
+                 "stage 2: context 32, 1 optimizer steps (1.000 passes of 1 steps)", "stage 2 done: 1 optimizer steps"):
         assert line in text, line
 
 
 def test_generation_stops_at_horizon_or_stop_token():
-    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=32, extension_steps=0, extension_epochs=0,
+    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=32, extension_warmup_epochs=0, extension_epochs=0,
                              max_new_tokens=8, n_samples=6, horizon_days=0.5, device="cpu")
     model = _model.build_model(config, 10, 0).eval()
     one_day = np.full(10, 86400.0)
@@ -385,7 +388,8 @@ def test_trajectories_cover_every_key_after_its_prediction_time(signal_run):
     assert predictions["predicted_boolean_value"].equals(predictions["predicted_boolean_probability"] >= 0.5,
                                                          check_names=False)
     training = json.loads((signal_run.artifacts["pretrain"] / "payload.json").read_text())["training"]
-    assert training["extension"]["optimizer_steps"] == TEST_CONFIG.extension_steps
+    extension = training["extension"]
+    assert extension["optimizer_steps"] == max(1, -(-TEST_CONFIG.extension_epochs * extension["steps_per_pass"] // 1))
 
 
 def test_saved_request_and_config_run_in_a_fresh_process(signal_run, tmp_path):

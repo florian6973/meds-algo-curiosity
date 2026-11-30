@@ -20,8 +20,8 @@ IGNORE = -100
 log = logging.getLogger(__name__)
 # Settings that do not affect stage 1, so a stage-1 checkpoint stays valid when they change.
 _NOT_STAGE_1 = {
-    "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_steps", "extension_epochs",
-    "max_extension_epochs", "n_samples", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
+    "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_warmup_epochs", "extension_epochs",
+    "n_samples", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
     "fallback_probability",
 }
 
@@ -149,8 +149,8 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
              pad_id: int, seed: int):
     """Stage 1: AdamW with linear warmup then cosine decay to ``final_lr_ratio`` (0226: 10x decay) at
     ``context_length``; keep the epoch with the lowest tuning loss and stop after ``early_stopping_patience`` epochs
-    without improvement. Stage 2 (0826 Sec. 3.2): ``extension_steps`` optimizer steps plus ``extension_epochs``
-    epochs at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine)."""
+    without improvement. Stage 2 (0826 Sec. 3.2): ``extension_warmup_epochs`` plus ``extension_epochs``
+    passes at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine)."""
     _seeded(seed)
     device = _device(config)
     model = build_model(config, vocab_size, pad_id).to(device)
@@ -249,8 +249,8 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
 
 
 def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: int, rng, device) -> dict | None:
-    """Stage 2: continue at the extended context for a fixed number of optimizer steps then epochs."""
-    if not (config.extension_steps or config.extension_epochs):
+    """Stage 2: continue at the extended context for a warm-up fraction of a pass, then ``extension_epochs`` passes."""
+    if not (config.extension_warmup_epochs or config.extension_epochs):
         return None
     length = config.extended_context_length
     lr = config.learning_rate * config.final_lr_ratio
@@ -258,14 +258,11 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
         group["lr"] = lr
     windows_per_epoch = len(_pack(train, pad_id, length))
     steps_per_epoch = max(1, math.ceil(windows_per_epoch / config.sequences_per_step))
-    planned = config.extension_steps + math.ceil(config.extension_epochs * steps_per_epoch)
-    cap = None if config.max_extension_epochs is None else math.ceil(config.max_extension_epochs * steps_per_epoch)
-    total = planned if cap is None else min(planned, cap)
+    passes = config.extension_warmup_epochs + config.extension_epochs
+    total = max(1, math.ceil(passes * steps_per_epoch))
     micro = _micro_batch(config, length)
-    log.info("stage 2: context %d, %d optimizer steps (%d planned, %s), %d optimizer steps per pass over the data, "
-             "micro-batch %d", length, total, planned,
-             "uncapped" if cap is None else f"capped at {config.max_extension_epochs} passes = {cap} steps",
-             steps_per_epoch, micro)
+    log.info("stage 2: context %d, %d optimizer steps (%.3f passes of %d steps), micro-batch %d", length, total,
+             passes, steps_per_epoch, micro)
     step, losses = 0, []
     progress = _Progress("stage 2", total, config.sequences_per_step)
     model.train()
@@ -285,7 +282,7 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
     tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device, micro) if len(tuning_windows) else None
     log.info("stage 2 done: %d optimizer steps, train loss %s, tuning loss %s", step,
              "n/a" if not losses else f"{np.mean(losses):.4f}", "n/a" if tuning_loss is None else f"{tuning_loss:.4f}")
-    return {"context_length": length, "optimizer_steps": step, "planned_optimizer_steps": planned,
+    return {"context_length": length, "optimizer_steps": step, "passes": passes, "steps_per_pass": steps_per_epoch,
             "micro_batch": micro, "train_loss": float(np.mean(losses)) if losses else None, "tuning_loss": tuning_loss}
 
 
