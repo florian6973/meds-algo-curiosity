@@ -10,6 +10,7 @@ import logging
 import math
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -20,8 +21,8 @@ IGNORE = -100
 log = logging.getLogger(__name__)
 # Settings that do not affect stage 1, so a stage-1 checkpoint stays valid when they change.
 _NOT_STAGE_1 = {
-    "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_steps", "extension_epochs",
-    "max_extension_epochs", "n_samples", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
+    "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_warmup_epochs", "extension_epochs",
+    "n_samples", "generation_batch_size", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
     "fallback_probability",
 }
 
@@ -149,8 +150,8 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
              pad_id: int, seed: int):
     """Stage 1: AdamW with linear warmup then cosine decay to ``final_lr_ratio`` (0226: 10x decay) at
     ``context_length``; keep the epoch with the lowest tuning loss and stop after ``early_stopping_patience`` epochs
-    without improvement. Stage 2 (0826 Sec. 3.2): ``extension_steps`` optimizer steps plus ``extension_epochs``
-    epochs at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine)."""
+    without improvement. Stage 2 (0826 Sec. 3.2): ``extension_warmup_epochs`` plus ``extension_epochs``
+    passes at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine)."""
     _seeded(seed)
     device = _device(config)
     model = build_model(config, vocab_size, pad_id).to(device)
@@ -249,8 +250,8 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
 
 
 def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: int, rng, device) -> dict | None:
-    """Stage 2: continue at the extended context for a fixed number of optimizer steps then epochs."""
-    if not (config.extension_steps or config.extension_epochs):
+    """Stage 2: continue at the extended context for a warm-up fraction of a pass, then ``extension_epochs`` passes."""
+    if not (config.extension_warmup_epochs or config.extension_epochs):
         return None
     length = config.extended_context_length
     lr = config.learning_rate * config.final_lr_ratio
@@ -258,14 +259,11 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
         group["lr"] = lr
     windows_per_epoch = len(_pack(train, pad_id, length))
     steps_per_epoch = max(1, math.ceil(windows_per_epoch / config.sequences_per_step))
-    planned = config.extension_steps + math.ceil(config.extension_epochs * steps_per_epoch)
-    cap = None if config.max_extension_epochs is None else math.ceil(config.max_extension_epochs * steps_per_epoch)
-    total = planned if cap is None else min(planned, cap)
+    passes = config.extension_warmup_epochs + config.extension_epochs
+    total = max(1, math.ceil(passes * steps_per_epoch))
     micro = _micro_batch(config, length)
-    log.info("stage 2: context %d, %d optimizer steps (%d planned, %s), %d optimizer steps per pass over the data, "
-             "micro-batch %d", length, total, planned,
-             "uncapped" if cap is None else f"capped at {config.max_extension_epochs} passes = {cap} steps",
-             steps_per_epoch, micro)
+    log.info("stage 2: context %d, %d optimizer steps (%.3f passes of %d steps), micro-batch %d", length, total,
+             passes, steps_per_epoch, micro)
     step, losses = 0, []
     progress = _Progress("stage 2", total, config.sequences_per_step)
     model.train()
@@ -285,7 +283,7 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
     tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device, micro) if len(tuning_windows) else None
     log.info("stage 2 done: %d optimizer steps, train loss %s, tuning loss %s", step,
              "n/a" if not losses else f"{np.mean(losses):.4f}", "n/a" if tuning_loss is None else f"{tuning_loss:.4f}")
-    return {"context_length": length, "optimizer_steps": step, "planned_optimizer_steps": planned,
+    return {"context_length": length, "optimizer_steps": step, "passes": passes, "steps_per_pass": steps_per_epoch,
             "micro_batch": micro, "train_loss": float(np.mean(losses)) if losses else None, "tuning_loss": tuning_loss}
 
 
@@ -303,21 +301,43 @@ def generate(model, prompt: list[int], config: CuriosityConfig, seed: int, token
     Up to ``max_attempts`` attempts of ``max_new_tokens`` each; every attempt re-prompts with the most recent
     ``generation_context - max_new_tokens`` tokens (left truncation). A sample stops at a stop token (death, end of
     record), once generated time passes the horizon, or when the token budget is spent.
+
+    Memory: futures run in groups of ``generation_batch_size``; the first attempt processes the prompt once and
+    copies its attention cache to the group; only the last position's logits are computed; bf16 on CUDA as in
+    training. The per-key random stream is consumed group by group.
     """
     device = next(model.parameters()).device
     generator = torch.Generator(device=device).manual_seed(seed)
-    n = config.n_samples
+    n, group = config.n_samples, config.generation_batch_size
+    window = config.generation_context - config.max_new_tokens
+    with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        prompt_tensor = torch.tensor(prompt, dtype=torch.long, device=device)[None, -window:]
+        prefill = model(input_ids=prompt_tensor, use_cache=True, logits_to_keep=1)
+        futures = []
+        for first in range(0, n, group):
+            futures += _generate_group(model, prompt, prefill, min(group, n - first), config, generator,
+                                       token_seconds, stop_ids, device)
+    return futures
+
+
+def _generate_group(model, prompt, prefill, n: int, config: CuriosityConfig, generator, token_seconds, stop_ids,
+                    device) -> list[tuple[list[int], str]]:
     seconds = torch.as_tensor(token_seconds, dtype=torch.float64, device=device)
     horizon = config.horizon_days * 86400.0
+    window = config.generation_context - config.max_new_tokens
     sequence = torch.tensor(prompt, dtype=torch.long, device=device).repeat(n, 1)
     elapsed = torch.zeros(n, dtype=torch.float64, device=device)
     active = torch.ones(n, dtype=torch.bool, device=device)
     lengths = torch.zeros(n, dtype=torch.long, device=device)
     reasons = ["token_budget"] * n
     start = sequence.shape[1]
-    for _ in range(config.max_attempts):
-        context = sequence[:, -(config.generation_context - config.max_new_tokens):]
-        output = model(input_ids=context, use_cache=True)
+    for attempt in range(config.max_attempts):
+        if attempt == 0:  # every future starts from the same prompt: reuse its cache
+            cache = copy.deepcopy(prefill.past_key_values)
+            cache.batch_repeat_interleave(n)
+            output = SimpleNamespace(logits=prefill.logits.expand(n, -1, -1), past_key_values=cache)
+        else:
+            output = model(input_ids=sequence[:, -window:], use_cache=True, logits_to_keep=1)
         for _ in range(config.max_new_tokens):
             probabilities = torch.softmax(output.logits[:, -1].float() / config.temperature, dim=-1)
             token = torch.multinomial(probabilities, 1, generator=generator)

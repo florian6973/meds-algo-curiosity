@@ -270,6 +270,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         (output / "payload.json").write_text(json.dumps({
             "vocabulary": _payload(data)["vocabulary"],
             "n_samples": config.n_samples,
+            "generation_batch_size": config.generation_batch_size,
             "sampling": {"temperature": config.temperature, "top_k": None, "top_p": None,
                          "key_seed": "sha256(seed:subject_id:prediction_time_us)"},
             "horizon_days": config.horizon_days,

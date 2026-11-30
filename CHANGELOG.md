@@ -1,7 +1,12 @@
 # Changes
 
-## 0.1.4 (2026-11-29)
+## 0.1.4 (2026-11-30)
 
+- `infer_trajectories` no longer runs out of GPU memory on long prompts. It ran all 100 futures as one batch,
+  reprocessed the prompt (up to 12,384 tokens) for each of them in float32 and kept the logits of every prompt
+  position: about 48 GB of logits and 60 GB of attention cache for Curiosity-S. The prompt is now processed once per
+  prediction time and its cache copied to each group of `generation_batch_size` (default 20) futures, only the
+  last position's logits are computed, and generation runs in bf16 on CUDA as training does.
 - Progress is streamed to the step log (`logs/<step>.log`, the SLURM output) while steps run: pretraining phases
   with their planned sizes, about one line a minute (step out of total, train loss, learning rate, throughput),
   epoch and tuning losses and the kept epoch; generation and task-evaluation progress with time left. Only
@@ -9,8 +14,11 @@
   sets the level.
 - Stage 2 no longer runs out of GPU memory where stage 1 fits: it uses `batch_size × context_length /
   extended_context_length` sequences per micro-batch (same tokens per micro-batch, same optimizer steps).
-- `max_extension_epochs` (default 3.0) caps stage 2 at three passes over the training data; the paper's 1,000
-  steps were dozens of passes on a cohort of tens of thousands of subjects. `None` restores the uncapped count.
+- Stage 2's length is measured in passes over the training data, so it scales with the dataset:
+  `extension_warmup_epochs` (0.007) + `extension_epochs` (1.5). The paper's "1,000 steps followed by 1.5 epochs" over
+  its 289B-token training split processed 435.6B tokens, so the 1,000 steps were about 0.7% of a pass; ported as a
+  fixed 1,000 steps of 512 sequences they were about 100 passes over NWICU. **Breaking:** `extension_steps` is
+  removed (configs that set it must use `extension_warmup_epochs`).
 - Optional `checkpoint_dir`: stage 1 is saved there and reused by a later run with the same data, seed and stage-1
   settings (a different `batch_size` included), so a failure in stage 2 does not repeat stage 1.
 
