@@ -1,7 +1,12 @@
 # Changes
 
-## 0.1.4 (2026-11-29)
+## 0.1.4 (2026-11-30)
 
+- `infer_trajectories` no longer runs out of GPU memory on long prompts. It ran all 100 futures as one batch,
+  reprocessed the prompt (up to 12,384 tokens) for each of them in float32 and kept the logits of every prompt
+  position: about 48 GB of logits and 60 GB of attention cache for Curiosity-S. The prompt is now processed once per
+  prediction time and its cache copied to each group of `generation_batch_size` (default 20) futures, only the
+  last position's logits are computed, and generation runs in bf16 on CUDA as training does.
 - Progress is streamed to the step log (`logs/<step>.log`, the SLURM output) while steps run: pretraining phases
   with their planned sizes, about one line a minute (step out of total, train loss, learning rate, throughput),
   epoch and tuning losses and the kept epoch; generation and task-evaluation progress with time left. Only

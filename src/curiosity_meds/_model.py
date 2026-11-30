@@ -10,6 +10,7 @@ import logging
 import math
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -21,7 +22,7 @@ log = logging.getLogger(__name__)
 # Settings that do not affect stage 1, so a stage-1 checkpoint stays valid when they change.
 _NOT_STAGE_1 = {
     "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_warmup_epochs", "extension_epochs",
-    "n_samples", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
+    "n_samples", "generation_batch_size", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
     "fallback_probability",
 }
 
@@ -300,21 +301,43 @@ def generate(model, prompt: list[int], config: CuriosityConfig, seed: int, token
     Up to ``max_attempts`` attempts of ``max_new_tokens`` each; every attempt re-prompts with the most recent
     ``generation_context - max_new_tokens`` tokens (left truncation). A sample stops at a stop token (death, end of
     record), once generated time passes the horizon, or when the token budget is spent.
+
+    Memory: futures run in groups of ``generation_batch_size``; the first attempt processes the prompt once and
+    copies its attention cache to the group; only the last position's logits are computed; bf16 on CUDA as in
+    training. The per-key random stream is consumed group by group.
     """
     device = next(model.parameters()).device
     generator = torch.Generator(device=device).manual_seed(seed)
-    n = config.n_samples
+    n, group = config.n_samples, config.generation_batch_size
+    window = config.generation_context - config.max_new_tokens
+    with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        prompt_tensor = torch.tensor(prompt, dtype=torch.long, device=device)[None, -window:]
+        prefill = model(input_ids=prompt_tensor, use_cache=True, logits_to_keep=1)
+        futures = []
+        for first in range(0, n, group):
+            futures += _generate_group(model, prompt, prefill, min(group, n - first), config, generator,
+                                       token_seconds, stop_ids, device)
+    return futures
+
+
+def _generate_group(model, prompt, prefill, n: int, config: CuriosityConfig, generator, token_seconds, stop_ids,
+                    device) -> list[tuple[list[int], str]]:
     seconds = torch.as_tensor(token_seconds, dtype=torch.float64, device=device)
     horizon = config.horizon_days * 86400.0
+    window = config.generation_context - config.max_new_tokens
     sequence = torch.tensor(prompt, dtype=torch.long, device=device).repeat(n, 1)
     elapsed = torch.zeros(n, dtype=torch.float64, device=device)
     active = torch.ones(n, dtype=torch.bool, device=device)
     lengths = torch.zeros(n, dtype=torch.long, device=device)
     reasons = ["token_budget"] * n
     start = sequence.shape[1]
-    for _ in range(config.max_attempts):
-        context = sequence[:, -(config.generation_context - config.max_new_tokens):]
-        output = model(input_ids=context, use_cache=True)
+    for attempt in range(config.max_attempts):
+        if attempt == 0:  # every future starts from the same prompt: reuse its cache
+            cache = copy.deepcopy(prefill.past_key_values)
+            cache.batch_repeat_interleave(n)
+            output = SimpleNamespace(logits=prefill.logits.expand(n, -1, -1), past_key_values=cache)
+        else:
+            output = model(input_ids=sequence[:, -window:], use_cache=True, logits_to_keep=1)
         for _ in range(config.max_new_tokens):
             probabilities = torch.softmax(output.logits[:, -1].float() / config.temperature, dim=-1)
             token = torch.multinomial(probabilities, 1, generator=generator)

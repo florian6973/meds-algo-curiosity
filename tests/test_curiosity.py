@@ -521,3 +521,28 @@ def test_step_logs_report_progress_without_patient_data(signal_run):
     assert "subject_id" not in text
     for code in meds["code"].unique().to_list():
         assert code not in text or len(code) < 4, code
+
+
+def test_generation_processes_the_prompt_once_and_keeps_only_last_logits():
+    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
+                             extension_epochs=0, max_new_tokens=8, max_attempts=2, n_samples=5,
+                             generation_batch_size=2, horizon_days=1e9, device="cpu")
+    model = _model.build_model(config, 12, 0).eval()
+    calls = []
+    real = model.forward
+
+    def forward(*args, **kwargs):
+        output = real(*args, **kwargs)
+        calls.append((tuple(kwargs["input_ids"].shape), tuple(output.logits.shape)))
+        return output
+
+    model.forward = forward
+    futures = _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {})
+    assert len(futures) == 5 and all(len(tokens) == 16 and reason == "token_budget" for tokens, reason in futures)
+    prompts = [c for c in calls if c[0][1] > 1]
+    # One prefill of the prompt for all five futures, then one re-prompt per group (sizes 2, 2, 1) for attempt 2.
+    assert [c[0][0] for c in prompts] == [1, 2, 2, 1]
+    assert all(logits[1] == 1 for _, logits in calls)  # never the logits of every prompt position
+    # Deterministic for a given seed and grouping.
+    model.forward = real
+    assert _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {}) == futures

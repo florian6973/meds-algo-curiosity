@@ -84,6 +84,11 @@ class CuriosityConfig(NNConfig):
     # Generation: 100 futures (chosen by Florent; the paper uses 20-80 per task, 60 for 365-day mortality, Sec. 4.1),
     # up to 4,000 tokens and four retries (the paper's 365-day mortality setting).
     n_samples: int = 100
+    # Futures generated together (routine; memory only): the prompt is processed once per prediction time and its
+    # attention cache copied to each group. The KV cache of a group is about generation_batch_size x
+    # generation_context x layers x 2 x hidden x 2 bytes (Curiosity-S at 16,384 tokens: 0.3 GB a future). Draws
+    # depend on it (the per-key random stream is consumed group by group), so it is recorded with the trajectories.
+    generation_batch_size: int = 20
     temperature: float = 1.0
     max_new_tokens: int = 4000
     max_attempts: int = 5
@@ -118,7 +123,7 @@ class CuriosityConfig(NNConfig):
             if getattr(self, name) is not None and getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
         positive = (
-            "head_dim", "mlp_ratio", "sequences_per_step", "max_epochs", "n_samples",
+            "head_dim", "mlp_ratio", "sequences_per_step", "max_epochs", "n_samples", "generation_batch_size",
             "max_new_tokens", "max_attempts", "min_bucket_observations", "min_code_count",
         )
         for name in positive:
