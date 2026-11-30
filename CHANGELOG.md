@@ -3,12 +3,16 @@
 ## 0.1.5 (2026-11-30)
 
 - Faster generation. On NWICU 0.1.4 took 29 minutes per prediction time (100 futures of ~1,800 tokens). Now:
-  - bf16 weights on CUDA (training computes in bf16), so attention uses the fused SDPA kernels; re-prompts no longer
-    materialize the attention matrix (0.1.4 peaked at 28 GB on a 3,870-token prompt);
+  - bf16 weights on CUDA (training computes in bf16), so attention uses the fused SDPA kernels and never
+    materializes the attention matrix (0.1.4 peaked at 28 GB on a 3,870-token prompt);
+  - one preallocated (static) attention cache per group of futures, instead of a cache re-copied at every token;
+    prompts and re-prompts are fed into it in 512-token chunks, so activations stay small at any prompt length
+    (a 0.1.5 draft re-prompted 100 futures x ~7,900 tokens at once and ran out of memory); positions are passed
+    explicitly, so the cache length is never read back from the GPU;
   - stopping (death, end of record, horizon) is decided on the GPU; the host checks whether any future is still
     running every 32 tokens instead of reading every future after every token;
-  - `generation_batch_size` defaults to as many futures as fit in about 70% of free GPU memory (all 100 for
-    Curiosity-S on a 44 GB GPU in most cases);
+  - `generation_batch_size` defaults to as many futures as fit in about 70% of free GPU memory (their caches),
+    split into equal groups (Curiosity-S at 16,384 tokens: about 0.3 GB a future);
   - tokens are written into a preallocated buffer instead of re-concatenating the sequence.
 - Futures no longer depend on how they are grouped: each token's random number is a hash of (key seed, future
   index, step). Draws therefore differ from 0.1.4 for the same seed.

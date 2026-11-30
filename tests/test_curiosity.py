@@ -523,11 +523,13 @@ def test_step_logs_report_progress_without_patient_data(signal_run):
         assert code not in text or len(code) < 4, code
 
 
-def test_generation_processes_the_prompt_once_and_keeps_only_last_logits():
+def test_generation_prefills_in_chunks_into_a_static_cache_with_last_logits(monkeypatch):
     config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
                              extension_epochs=0, max_new_tokens=8, max_attempts=2, n_samples=5,
                              generation_batch_size=2, horizon_days=1e9, device="cpu")
     model = _model.build_model(config, 12, 0).eval()
+    prompt = [1 + i % 11 for i in range(30)]
+    reference = _model.generate(model, prompt, config, 0, np.zeros(12), {})
     calls = []
     real = model.forward
 
@@ -536,20 +538,22 @@ def test_generation_processes_the_prompt_once_and_keeps_only_last_logits():
         calls.append((tuple(kwargs["input_ids"].shape), tuple(output.logits.shape)))
         return output
 
+    monkeypatch.setattr(_model, "_PREFILL_CHUNK", 7)
     model.forward = forward
-    futures = _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {})
+    futures = _model.generate(model, prompt, config, 0, np.zeros(12), {})
     assert len(futures) == 5 and all(len(tokens) == 16 and reason == "token_budget" for tokens, reason in futures)
-    prompts = [c for c in calls if c[0][1] > 1]
-    # One prefill of the prompt for all five futures, then one re-prompt per group (sizes 2, 2, 1) for attempt 2.
-    assert [c[0][0] for c in prompts] == [1, 2, 2, 1]
+    prompts = [shape for shape, _ in calls if shape[1] > 1]
+    # Groups of 2, 2 and 1; per attempt the 30- then 38-token context in 7-token chunks (5 and 6 chunks).
+    assert max(shape[1] for shape in prompts) == 7 and sorted({shape[0] for shape in prompts}) == [1, 2]
+    assert len(prompts) == 3 * (5 + 6)
     assert all(logits[1] == 1 for _, logits in calls)  # never the logits of every prompt position
+    assert futures == reference  # 7-token chunks give the same futures as 512-token chunks
     # Deterministic for a seed, and independent of grouping: each draw is hashed from (seed, future, step).
     model.forward = real
-    assert _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {}) == futures
     for group in (1, 5, None):
         regrouped = dataclasses.replace(config, generation_batch_size=group)
-        assert _model.generate(model, [1, 2, 3, 4, 5, 6], regrouped, 0, np.zeros(12), {}) == futures
-    assert _model.generate(model, [1, 2, 3, 4, 5, 6], config, 1, np.zeros(12), {}) != futures
+        assert _model.generate(model, prompt, regrouped, 0, np.zeros(12), {}) == reference
+    assert _model.generate(model, prompt, config, 1, np.zeros(12), {}) != reference
 
 
 def test_draws_are_uniform_hashes_of_seed_future_and_step():

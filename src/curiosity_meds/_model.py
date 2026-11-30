@@ -305,30 +305,30 @@ def generate(model, prompt: list[int], config: CuriosityConfig, seed: int, token
     ``generation_context - max_new_tokens`` tokens (left truncation). A sample stops at a stop token (death, end of
     record), once generated time passes the horizon, or when the token budget is spent.
 
-    Speed and memory: the prompt is processed once and its attention cache copied to each group of futures
-    (``generation_batch_size``, by default as many as fit); only last-position logits are computed; stopping is
-    decided on the device, and the host checks whether any future is still running every ``_CHECK_EVERY`` tokens.
-    Each token's random number is a hash of (``seed``, future index, step), so futures do not depend on grouping.
+    Speed and memory: futures run in groups (``generation_batch_size``, by default as many as fit, split evenly);
+    each group has one preallocated attention cache, prompts are fed in ``_PREFILL_CHUNK``-token chunks with
+    last-position logits only, positions are passed explicitly, and stopping is decided on the device with a host
+    check every ``_CHECK_EVERY`` tokens. Each token's random number is a hash of (``seed``, future index, step), so
+    futures do not depend on grouping.
     """
     device = next(model.parameters()).device
     n = config.n_samples
-    window = config.generation_context - config.max_new_tokens
     names = ["token_budget", "horizon", *sorted(set(stop_ids.values()))]
     codes = torch.zeros(len(token_seconds), dtype=torch.long, device=device)
     for token_id, reason in stop_ids.items():
         codes[token_id] = names.index(reason)
     seconds = torch.as_tensor(token_seconds, dtype=torch.float64, device=device)
+    largest = _group_size(model, config, device)
+    size = math.ceil(n / math.ceil(n / largest))  # even groups: 50 + 50 rather than 92 + 8
+    futures = []
     with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        prompt_tensor = torch.tensor(prompt[-window:], dtype=torch.long, device=device)[None]
-        prefill = model(input_ids=prompt_tensor, use_cache=True, logits_to_keep=1)
-        group = _group_size(model, config, device)
-        futures = []
-        for first in range(0, n, group):
-            futures += _generate_group(model, prompt, prefill, range(first, min(first + group, n)), config, seed,
-                                       seconds, codes, names, device)
+        for first in range(0, n, size):
+            futures += _generate_group(model, prompt, range(first, min(first + size, n)), config, seed, seconds,
+                                       codes, names, device)
     return futures
 
 
+_PREFILL_CHUNK = 512
 _CHECK_EVERY = 32
 _M32 = 0xFFFFFFFF
 
@@ -350,7 +350,11 @@ def _uniforms(seed: int, futures: torch.Tensor, step: int) -> torch.Tensor:
 
 
 def _group_size(model, config: CuriosityConfig, device) -> int:
-    """Futures per group: ``generation_batch_size``, else as many as fit in ~70% of free GPU memory (all on CPU)."""
+    """Largest group: ``generation_batch_size``, else as many futures as fit in ~70% of free GPU memory (all on CPU).
+
+    Per future: its preallocated KV cache at ``generation_context`` (bf16), plus a prefill chunk's activations
+    (chunked prefill bounds them to ``_PREFILL_CHUNK`` positions).
+    """
     n = config.n_samples
     if config.generation_batch_size is not None:
         return min(config.generation_batch_size, n)
@@ -359,18 +363,31 @@ def _group_size(model, config: CuriosityConfig, device) -> int:
     c = model.config
     head_dim = c.hidden_size // c.num_attention_heads
     cache = c.num_hidden_layers * 2 * c.num_key_value_heads * head_dim * config.generation_context * 2
-    # A re-prompt's live activations (bf16): a few window x intermediate tensors per future.
-    activations = 4 * (config.generation_context - config.max_new_tokens) * c.intermediate_size * 2
+    activations = 4 * _PREFILL_CHUNK * c.intermediate_size * 2  # a chunk's MLP tensors (bf16)
     free, _ = torch.cuda.mem_get_info(device)
     return max(1, min(n, int(0.7 * free) // (cache + activations)))
 
 
-def _generate_group(model, prompt, prefill, futures: range, config: CuriosityConfig, seed: int, seconds, codes,
-                    names, device) -> list[tuple[list[int], str]]:
+def _prefill(model, cache, context: torch.Tensor, device) -> torch.Tensor:
+    """Feed ``context`` into an emptied ``cache`` in chunks; the last position's logits."""
+    cache.reset()
+    for start in range(0, context.shape[1], _PREFILL_CHUNK):
+        chunk = context[:, start : start + _PREFILL_CHUNK]
+        positions = torch.arange(start, start + chunk.shape[1], device=device)
+        output = model(input_ids=chunk, past_key_values=cache, cache_position=positions, use_cache=True,
+                       logits_to_keep=1)
+    return output.logits[:, -1]
+
+
+def _generate_group(model, prompt, futures: range, config: CuriosityConfig, seed: int, seconds, codes, names,
+                    device) -> list[tuple[list[int], str]]:
+    from transformers import StaticCache
+
     n = len(futures)
     index = torch.arange(futures.start, futures.stop, device=device)
     horizon = config.horizon_days * 86400.0
     window = config.generation_context - config.max_new_tokens
+    cache = StaticCache(config=model.config, max_cache_len=config.generation_context)
     start = len(prompt)
     sequence = torch.empty((n, start + config.max_attempts * config.max_new_tokens), dtype=torch.long, device=device)
     sequence[:, :start] = torch.tensor(prompt, dtype=torch.long, device=device)
@@ -379,15 +396,10 @@ def _generate_group(model, prompt, prefill, futures: range, config: CuriosityCon
     active = torch.ones(n, dtype=torch.bool, device=device)
     lengths = torch.zeros(n, dtype=torch.long, device=device)
     reason = torch.zeros(n, dtype=torch.long, device=device)  # 0: token budget
-    for attempt in range(config.max_attempts):
-        if attempt == 0:  # every future starts from the same prompt: reuse its cache
-            cache = copy.deepcopy(prefill.past_key_values)
-            cache.batch_repeat_interleave(n)
-            logits, past = prefill.logits[:, -1].expand(n, -1), cache
-        else:
-            output = model(input_ids=sequence[:, max(0, position - window) : position], use_cache=True,
-                           logits_to_keep=1)
-            logits, past = output.logits[:, -1], output.past_key_values
+    for _ in range(config.max_attempts):
+        context = sequence[:, max(0, position - window) : position]
+        logits = _prefill(model, cache, context, device)
+        filled = context.shape[1]
         for k in range(config.max_new_tokens):
             cdf = torch.cumsum(torch.softmax(logits.float() / config.temperature, dim=-1), dim=-1)
             draw = (_uniforms(seed, index, step) * cdf[:, -1].double()).float()
@@ -401,10 +413,11 @@ def _generate_group(model, prompt, prefill, futures: range, config: CuriosityCon
             stopped = active & (code != 0)
             reason = torch.where(stopped, code, reason)
             active &= ~stopped
-            if (k + 1) % _CHECK_EVERY == 0 and not bool(active.any()):
+            if k + 1 == config.max_new_tokens or ((k + 1) % _CHECK_EVERY == 0 and not bool(active.any())):
                 break
-            output = model(input_ids=token[:, None], past_key_values=past, use_cache=True)
-            logits, past = output.logits[:, -1], output.past_key_values
+            output = model(input_ids=token[:, None], past_key_values=cache, use_cache=True,
+                           cache_position=torch.tensor([filled + k], device=device))
+            logits = output.logits[:, -1]
         if not bool(active.any()):
             break
     sequence, lengths, reason = sequence.cpu(), lengths.tolist(), reason.tolist()
