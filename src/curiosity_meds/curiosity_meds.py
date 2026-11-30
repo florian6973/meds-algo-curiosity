@@ -272,7 +272,9 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
             "n_samples": config.n_samples,
             "generation_batch_size": config.generation_batch_size,
             "sampling": {"temperature": config.temperature, "top_k": None, "top_p": None,
-                         "key_seed": "sha256(seed:subject_id:prediction_time_us)"},
+                         "key_seed": "sha256(seed:subject_id:prediction_time_us)",
+                         "draws": "inverse CDF of a uniform hashed from (key seed, future index, step); "
+                                  "independent of generation_batch_size"},
             "horizon_days": config.horizon_days,
             "max_new_tokens": config.max_new_tokens, "max_attempts": config.max_attempts,
             "prompt": "BOS, demographics at the start of the visible timeline, events recorded at or before "

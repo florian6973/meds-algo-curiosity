@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "meds-algorithm-curiosity"
-version = "0.1.4"
+version = "0.1.5"
 description = "Curiosity-0826 generative medical event model: Qwen2 decoder pretrained on tokenized MEDS timelines, zero-shot task prediction by Monte Carlo generation of future timelines."
 readme = "README.md"
 authors = [{name = "Florent Pollet", email = "flo1.raymond@gmail.com"}]
@@ -21,7 +21,7 @@ dependencies = [
   "numpy>=1.26",
   "torch>=2.6",
   # Qwen2ForCausalLM, the paper's architecture (Sec. 5.3.1).
-  "transformers>=4.51",
+  "transformers>=4.51,<5.40",
 ]
 
 [project.optional-dependencies]

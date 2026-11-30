@@ -84,11 +84,12 @@ class CuriosityConfig(NNConfig):
     # Generation: 100 futures (chosen by Florent; the paper uses 20-80 per task, 60 for 365-day mortality, Sec. 4.1),
     # up to 4,000 tokens and four retries (the paper's 365-day mortality setting).
     n_samples: int = 100
-    # Futures generated together (routine; memory only): the prompt is processed once per prediction time and its
-    # attention cache copied to each group. The KV cache of a group is about generation_batch_size x
-    # generation_context x layers x 2 x hidden x 2 bytes (Curiosity-S at 16,384 tokens: 0.3 GB a future). Draws
-    # depend on it (the per-key random stream is consumed group by group), so it is recorded with the trajectories.
-    generation_batch_size: int = 20
+    # Futures generated together (routine; speed and memory only). None: as many as fit in about 70% of the free GPU
+    # memory (all of them on CPU). The prompt is processed once per prediction time and its attention cache copied
+    # to each group; a future's KV cache is about generation_context x layers x 2 x hidden x 2 bytes in bf16
+    # (Curiosity-S at 16,384 tokens: 0.3 GB). Draws do not depend on it: each token's random number is a hash of
+    # (key seed, future index, step).
+    generation_batch_size: int | None = None
     temperature: float = 1.0
     max_new_tokens: int = 4000
     max_attempts: int = 5
@@ -123,12 +124,14 @@ class CuriosityConfig(NNConfig):
             if getattr(self, name) is not None and getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
         positive = (
-            "head_dim", "mlp_ratio", "sequences_per_step", "max_epochs", "n_samples", "generation_batch_size",
+            "head_dim", "mlp_ratio", "sequences_per_step", "max_epochs", "n_samples",
             "max_new_tokens", "max_attempts", "min_bucket_observations", "min_code_count",
         )
         for name in positive:
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
+        if self.generation_batch_size is not None and self.generation_batch_size < 1:
+            raise ValueError("generation_batch_size must be positive or None")
         if not 0 <= self.min_code_share < 1:
             raise ValueError("min_code_share must be in [0, 1)")
         if self.sequences_per_step % self.batch_size:

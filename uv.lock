@@ -593,7 +593,7 @@ orchestration = [
 
 [[package]]
 name = "meds-algorithm-curiosity"
-version = "0.1.4"
+version = "0.1.5"
 source = { editable = "." }
 dependencies = [
     { name = "aces-relaxations" },
@@ -621,7 +621,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "torch", specifier = ">=2.6" },
-    { name = "transformers", specifier = ">=4.51" },
+    { name = "transformers", specifier = ">=4.51,<5.40" },
 ]
 provides-extras = ["orchestration", "test"]
 

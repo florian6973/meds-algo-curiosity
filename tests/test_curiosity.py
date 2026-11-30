@@ -543,6 +543,41 @@ def test_generation_processes_the_prompt_once_and_keeps_only_last_logits():
     # One prefill of the prompt for all five futures, then one re-prompt per group (sizes 2, 2, 1) for attempt 2.
     assert [c[0][0] for c in prompts] == [1, 2, 2, 1]
     assert all(logits[1] == 1 for _, logits in calls)  # never the logits of every prompt position
-    # Deterministic for a given seed and grouping.
+    # Deterministic for a seed, and independent of grouping: each draw is hashed from (seed, future, step).
     model.forward = real
     assert _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {}) == futures
+    for group in (1, 5, None):
+        regrouped = dataclasses.replace(config, generation_batch_size=group)
+        assert _model.generate(model, [1, 2, 3, 4, 5, 6], regrouped, 0, np.zeros(12), {}) == futures
+    assert _model.generate(model, [1, 2, 3, 4, 5, 6], config, 1, np.zeros(12), {}) != futures
+
+
+def test_draws_are_uniform_hashes_of_seed_future_and_step():
+    futures = torch.arange(1000)
+    draws = _model._uniforms(2**40 + 7, futures, 3)
+    assert draws.shape == (1000,) and 0 < float(draws.min()) and float(draws.max()) < 1
+    assert abs(float(draws.mean()) - 0.5) < 0.03 and len(set(draws.tolist())) == 1000
+    assert torch.equal(_model._uniforms(2**40 + 7, futures[10:20], 3), draws[10:20])
+    assert not torch.equal(_model._uniforms(2**40 + 7, futures, 4), draws)
+    assert not torch.equal(_model._uniforms(2**40 + 8, futures, 3), draws)
+
+
+def test_generation_stops_each_future_at_its_own_reason():
+    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
+                             extension_epochs=0, max_new_tokens=40, max_attempts=1, n_samples=64,
+                             horizon_days=1.0, device="cpu")
+    model = _model.build_model(config, 12, 0).eval()
+    seconds = np.zeros(12)
+    seconds[3] = 43200.0  # half a day: the second such token passes the 1-day horizon
+    futures = _model.generate(model, [1, 2], config, 0, seconds, {5: "death", 6: "end_of_record"})
+    for tokens, reason in futures:
+        if reason == "death":
+            assert tokens[-1] == 5 and 5 not in tokens[:-1]
+        elif reason == "end_of_record":
+            assert tokens[-1] == 6 and 6 not in tokens[:-1]
+        elif reason == "horizon":
+            assert tokens.count(3) == 3 and tokens[-1] == 3
+        else:
+            assert reason == "token_budget" and len(tokens) == 40
+        assert 5 not in tokens[:-1] and 6 not in tokens[:-1]
+    assert {"death", "end_of_record", "horizon"} <= {reason for _, reason in futures}
