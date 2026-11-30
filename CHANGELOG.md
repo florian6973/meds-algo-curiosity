@@ -9,8 +9,11 @@
   sets the level.
 - Stage 2 no longer runs out of GPU memory where stage 1 fits: it uses `batch_size × context_length /
   extended_context_length` sequences per micro-batch (same tokens per micro-batch, same optimizer steps).
-- `max_extension_epochs` (default 3.0) caps stage 2 at three passes over the training data; the paper's 1,000
-  steps were dozens of passes on a cohort of tens of thousands of subjects. `None` restores the uncapped count.
+- Stage 2's length is measured in passes over the training data, so it scales with the dataset:
+  `extension_warmup_epochs` (0.007) + `extension_epochs` (1.5). The paper's "1,000 steps followed by 1.5 epochs" over
+  its 289B-token training split processed 435.6B tokens, so the 1,000 steps were about 0.7% of a pass; ported as a
+  fixed 1,000 steps of 512 sequences they were about 100 passes over NWICU. **Breaking:** `extension_steps` is
+  removed (configs that set it must use `extension_warmup_epochs`).
 - Optional `checkpoint_dir`: stage 1 is saved there and reused by a later run with the same data, seed and stage-1
   settings (a different `batch_size` included), so a failure in stage 2 does not repeat stage 1.
 
