@@ -245,19 +245,27 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         log.info("generating %d futures for each of %d prediction times (%d subjects), up to %d tokens and %d attempts "
                  "each, horizon %.0f days", config.n_samples, prompts.height, prompts["subject_id"].n_unique(),
                  config.max_new_tokens, config.max_attempts, config.horizon_days)
-        started = last = time.monotonic()
-        for done, (subject_id, prediction_time, prompt) in enumerate(prompts.iter_rows(), 1):
-            seed = _model.key_seed(request.execution.seed, subject_id, (prediction_time - _EPOCH) // timedelta(microseconds=1))
+        rows = prompts.rows()
+        seeds = [_model.key_seed(request.execution.seed, subject_id, (prediction_time - _EPOCH) // timedelta(microseconds=1))
+                 for subject_id, prediction_time, _ in rows]
+        started = time.monotonic()
+        last = [started]
+
+        def progress(done: int, total: int) -> None:
+            now = time.monotonic()
+            if done == total or now - last[0] >= 60:
+                last[0], elapsed = now, now - started
+                log.info("generation: %d/%d prediction times, %.0f s elapsed, %.1f s per prediction time, about %.0f s "
+                         "left", done, total, elapsed, elapsed / done, elapsed / done * (total - done))
+
+        generated = _model.generate_many(model, [prompt for _, _, prompt in rows], seeds, config, token_seconds,
+                                         stop_ids, progress)
+        for (subject_id, prediction_time, prompt), seed, futures in zip(rows, seeds, generated):
             draws = np.random.default_rng(seed)
-            for sample, (tokens, reason) in enumerate(_model.generate(model, prompt, config, seed, token_seconds, stop_ids)):
+            for sample, (tokens, reason) in enumerate(futures):
                 decoded, clock, invalid = vocabulary.decode(tokens, prediction_time, draws.random(len(tokens)))
                 events.extend((subject_id, prediction_time, sample, *event) for event in decoded)
                 samples.append((subject_id, prediction_time, sample, reason, clock, len(tokens), invalid, len(prompt)))
-            now = time.monotonic()
-            if done in (1, prompts.height) or now - last >= 60:
-                last, elapsed = now, now - started
-                log.info("generation: %d/%d prediction times, %.0f s elapsed, %.1f s per prediction time, about %.0f s "
-                         "left", done, prompts.height, elapsed, elapsed / done, elapsed / done * (prompts.height - done))
         output = request.output.directory
         pl.DataFrame(events, orient="row", schema={
             "subject_id": pl.Int64, "prediction_time": pl.Datetime("us"), "sample": pl.Int32,

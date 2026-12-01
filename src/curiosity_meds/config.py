@@ -84,11 +84,10 @@ class CuriosityConfig(NNConfig):
     # Generation: 100 futures (chosen by Florent; the paper uses 20-80 per task, 60 for 365-day mortality, Sec. 4.1),
     # up to 4,000 tokens and four retries (the paper's 365-day mortality setting).
     n_samples: int = 100
-    # Futures generated together (routine; speed and memory only). None: as many as fit in about 70% of the free GPU
-    # memory (all of them on CPU), split into equal groups. Each group has one preallocated attention cache of about
-    # generation_context x layers x 2 x hidden x 2 bytes per future in bf16 (Curiosity-S at 16,384 tokens: 0.3 GB),
-    # filled in 512-token chunks. Draws do not depend on it: each token's random number is a hash of (key seed,
-    # future index, step).
+    # Most futures generated together, across prediction times (routine; speed and memory only). None: as many as
+    # fit in about 70% of the available GPU memory (no limit on CPU). An attempt's attention cache takes about
+    # (context + max_new_tokens) x layers x 2 x hidden x 2 bytes per future in bf16 (Curiosity-S: 18 KB a token).
+    # Draws do not depend on it: each token's random number is a hash of (key seed, future index, step).
     generation_batch_size: int | None = None
     temperature: float = 1.0
     max_new_tokens: int = 4000

@@ -511,7 +511,7 @@ def test_step_logs_report_progress_without_patient_data(signal_run):
     from .conftest import SIGNAL_LOGS
 
     text = "\n".join(SIGNAL_LOGS)
-    for line in ("stage 1: context", "stage 2: context", "generating", "generation: 1/", "evaluating the task on",
+    for line in ("stage 1: context", "stage 2: context", "generating", "generation: 40/40 prediction times", "evaluating the task on",
                  "predictions:"):
         assert line in text, line
     predictions = pl.read_parquet(signal_run.artifacts["predict_zero_shot_materialized"] / "predictions.parquet")
@@ -543,12 +543,11 @@ def test_generation_prefills_in_chunks_into_a_static_cache_with_last_logits(monk
     futures = _model.generate(model, prompt, config, 0, np.zeros(12), {})
     assert len(futures) == 5 and all(len(tokens) == 16 and reason == "token_budget" for tokens, reason in futures)
     prompts = [shape for shape, _ in calls if shape[1] > 1]
-    # Groups of 2, 2 and 1; per attempt the 30- then 38-token context in 7-token chunks (5 and 6 chunks).
+    # Batches of 2, 2 and 1 futures; per attempt the 30- then 38-token context in 7-token chunks (5 and 6 chunks).
     assert max(shape[1] for shape in prompts) == 7 and sorted({shape[0] for shape in prompts}) == [1, 2]
     assert len(prompts) == 3 * (5 + 6)
     assert all(logits[1] == 1 for _, logits in calls)  # never the logits of every prompt position
     assert futures == reference  # 7-token chunks give the same futures as 512-token chunks
-    # Deterministic for a seed, and independent of grouping: each draw is hashed from (seed, future, step).
     model.forward = real
     for group in (1, 5, None):
         regrouped = dataclasses.replace(config, generation_batch_size=group)
@@ -556,14 +555,27 @@ def test_generation_prefills_in_chunks_into_a_static_cache_with_last_logits(monk
     assert _model.generate(model, prompt, config, 1, np.zeros(12), {}) != reference
 
 
-def test_draws_are_uniform_hashes_of_seed_future_and_step():
-    futures = torch.arange(1000)
-    draws = _model._uniforms(2**40 + 7, futures, 3)
-    assert draws.shape == (1000,) and 0 < float(draws.min()) and float(draws.max()) < 1
-    assert abs(float(draws.mean()) - 0.5) < 0.03 and len(set(draws.tolist())) == 1000
-    assert torch.equal(_model._uniforms(2**40 + 7, futures[10:20], 3), draws[10:20])
-    assert not torch.equal(_model._uniforms(2**40 + 7, futures, 4), draws)
-    assert not torch.equal(_model._uniforms(2**40 + 8, futures, 3), draws)
+def test_futures_do_not_depend_on_batching_with_other_prompts():
+    """Prompts of different lengths share left-padded batches; each prompt's futures equal those generated alone."""
+    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
+                             extension_epochs=0, max_new_tokens=6, max_attempts=3, n_samples=4, horizon_days=0.5,
+                             device="cpu")
+    _model._seeded(0)  # the random model must not depend on earlier tests' RNG use
+    model = _model.build_model(config, 12, 0).eval()
+    seconds = np.full(12, 7200.0)  # two hours a token: the 0.5-day horizon is passed at the 7th token
+    seconds[[0, 5]] = 0.0
+    stops = {5: "death"}
+    prompts = [[1 + (i * 7) % 11 for i in range(length)] for length in (30, 13, 22, 61)]  # 61 > the 58-token window
+    seeds = [11, 2**40 + 3, 7, 2**63 + 5]
+    alone = [_model.generate(model, p, config, s, seconds, stops) for p, s in zip(prompts, seeds)]
+    for group in (None, 3, 7, 16):
+        batched = dataclasses.replace(config, generation_batch_size=group)
+        assert _model.generate_many(model, prompts, seeds, batched, seconds, stops) == alone, group
+    assert {reason for futures in alone for _, reason in futures} >= {"death", "horizon"}
+    done = []
+    _model.generate_many(model, prompts, seeds, dataclasses.replace(config, generation_batch_size=4), seconds, stops,
+                         lambda finished, total: done.append((finished, total)))
+    assert done[-1] == (4, 4) and [f for f, _ in done] == sorted(f for f, _ in done)
 
 
 def test_generation_stops_each_future_at_its_own_reason():
