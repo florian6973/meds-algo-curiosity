@@ -1,5 +1,28 @@
 # Changes
 
+## 0.1.5 (2026-11-30)
+
+- Faster generation. On NWICU 0.1.4 took 29 minutes per prediction time (100 futures of ~1,800 tokens). Now:
+  - bf16 weights on CUDA (training computes in bf16), so attention uses the fused SDPA kernels and never
+    materializes the attention matrix (0.1.4 peaked at 28 GB on a 3,870-token prompt);
+  - futures of several prediction times share a batch (prompts sorted by length, left-padded with an attention
+    mask and per-row positions), so the few futures that run to the token budget are paid once per batch instead
+    of once per prediction time; only futures still running are re-prompted in later attempts;
+  - each attempt gets one preallocated (static) attention cache sized to its context plus `max_new_tokens`,
+    instead of a cache re-copied at every token, filled in 512-token chunks so activations stay small at any
+    prompt length (a draft re-prompted 100 futures x ~7,900 tokens at once and ran out of memory); positions are
+    passed explicitly, so the cache length is never read back from the GPU;
+  - stopping (death, end of record, horizon) is decided on the GPU; the host checks whether any future is still
+    running every 32 tokens instead of reading every future after every token;
+  - `generation_batch_size` (now the most futures per batch, across prediction times) defaults to as many as fit
+    in about 70% of the available GPU memory, counting memory PyTorch has reserved but not allocated (a draft
+    counted only driver-free memory, so prediction times after the first got small groups);
+  - tokens are written into a preallocated buffer instead of re-concatenating the sequence.
+- Futures depend neither on batching nor on the other prediction times in a batch: each token's random number is
+  a hash of (key seed, future index, step). Draws therefore differ from 0.1.4 for the same seed.
+- `infer_trajectories` logs progress per batch of prediction times.
+- `transformers<5.40`: that release removes the `past_key_values` argument the generation loop uses.
+
 ## 0.1.4 (2026-11-30)
 
 - `infer_trajectories` no longer runs out of GPU memory on long prompts. It ran all 100 futures as one batch,

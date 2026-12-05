@@ -10,7 +10,6 @@ import logging
 import math
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -79,9 +78,13 @@ def build_model(config: CuriosityConfig, vocab_size: int, pad_id: int):
 
 
 def load_model(directory: Path, config: CuriosityConfig):
+    """The saved model for generation: bf16 weights on CUDA (training computes in bf16 under autocast), so attention
+    uses the fused SDPA kernels and never materializes the attention matrix; float32 on CPU."""
     from transformers import Qwen2ForCausalLM
 
-    return Qwen2ForCausalLM.from_pretrained(directory).to(_device(config)).eval()
+    device = _device(config)
+    model = Qwen2ForCausalLM.from_pretrained(directory, attn_implementation="sdpa")
+    return model.to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32).eval()
 
 
 def _pack(sequences: list[np.ndarray], pad_id: int, length: int) -> np.ndarray:
@@ -296,64 +299,183 @@ def key_seed(seed: int, subject_id: int, prediction_time_us: int) -> int:
 @torch.no_grad()
 def generate(model, prompt: list[int], config: CuriosityConfig, seed: int, token_seconds: np.ndarray,
              stop_ids: dict[int, str]) -> list[tuple[list[int], str]]:
-    """``n_samples`` futures continuing ``prompt`` at ``temperature`` (no top-k/top-p, paper Sec. 5.5).
+    """``n_samples`` futures continuing ``prompt``; see :func:`generate_many`."""
+    return generate_many(model, [prompt], [seed], config, token_seconds, stop_ids)[0]
+
+
+def generate_many(model, prompts: list[list[int]], seeds: list[int], config: CuriosityConfig, token_seconds: np.ndarray,
+                  stop_ids: dict[int, str], progress=None) -> list[list[tuple[list[int], str]]]:
+    """``n_samples`` futures continuing each prompt at ``temperature`` (no top-k/top-p, paper Sec. 5.5).
 
     Up to ``max_attempts`` attempts of ``max_new_tokens`` each; every attempt re-prompts with the most recent
-    ``generation_context - max_new_tokens`` tokens (left truncation). A sample stops at a stop token (death, end of
+    ``generation_context - max_new_tokens`` tokens (left truncation). A future stops at a stop token (death, end of
     record), once generated time passes the horizon, or when the token budget is spent.
 
-    Memory: futures run in groups of ``generation_batch_size``; the first attempt processes the prompt once and
-    copies its attention cache to the group; only the last position's logits are computed; bf16 on CUDA as in
-    training. The per-key random stream is consumed group by group.
+    Speed and memory: futures of several prompts share a batch (prompts sorted by length, left-padded with an
+    attention mask and per-row positions), as many as fit in ~70% of the available GPU memory or at most
+    ``generation_batch_size``. Each attempt gets a preallocated attention cache sized to its context plus
+    ``max_new_tokens``, filled in ``_PREFILL_CHUNK``-token chunks with last-position logits only; only futures still
+    running are re-prompted. Stopping is decided on the device with a host check every ``_CHECK_EVERY`` tokens.
+    Each token's random number is a hash of (prompt seed, future index, step), so futures depend neither on the
+    batching nor on the other prompts. ``progress(done, total)`` is called after each batch.
     """
     device = next(model.parameters()).device
-    generator = torch.Generator(device=device).manual_seed(seed)
-    n, group = config.n_samples, config.generation_batch_size
-    window = config.generation_context - config.max_new_tokens
+    n, window = config.n_samples, config.generation_context - config.max_new_tokens
+    names = ["token_budget", "horizon", *sorted(set(stop_ids.values()))]
+    codes = torch.zeros(len(token_seconds), dtype=torch.long, device=device)
+    for token_id, reason in stop_ids.items():
+        codes[token_id] = names.index(reason)
+    tables = (codes, torch.as_tensor(token_seconds, dtype=torch.float64, device=device), names)
+    order = sorted(range(len(prompts)), key=lambda i: (len(prompts[i]), i))
+    rows = [(i, j) for i in order for j in range(n)]
+    fits = _batch_fits(model, config, device)
+    results: list[list] = [[None] * n for _ in prompts]
+    first = finished = 0
     with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        prompt_tensor = torch.tensor(prompt, dtype=torch.long, device=device)[None, -window:]
-        prefill = model(input_ids=prompt_tensor, use_cache=True, logits_to_keep=1)
-        futures = []
-        for first in range(0, n, group):
-            futures += _generate_group(model, prompt, prefill, min(group, n - first), config, generator,
-                                       token_seconds, stop_ids, device)
-    return futures
+        while first < len(rows):
+            last = first + 1
+            while last < len(rows) and fits(last + 1 - first, min(len(prompts[rows[last][0]]), window)):
+                last += 1
+            batch = rows[first:last]
+            for (i, j), future in zip(batch, _generate_rows(model, prompts, seeds, batch, config, tables, fits, device)):
+                results[i][j] = future
+            first = last
+            finished += sum(1 for _, j in batch if j == n - 1)  # prompts whose last future is done
+            if progress is not None:
+                progress(finished, len(prompts))
+    return results
 
 
-def _generate_group(model, prompt, prefill, n: int, config: CuriosityConfig, generator, token_seconds, stop_ids,
-                    device) -> list[tuple[list[int], str]]:
-    seconds = torch.as_tensor(token_seconds, dtype=torch.float64, device=device)
+_PREFILL_CHUNK = 512
+_CHECK_EVERY = 32
+_M32 = 0xFFFFFFFF
+
+
+def _fmix32(h: torch.Tensor) -> torch.Tensor:
+    """MurmurHash3's 32-bit finalizer on int64 tensors holding 32-bit values (products wrap; low bits are exact)."""
+    h = h ^ (h >> 16)
+    h = (h * 0x85EBCA6B) & _M32
+    h = h ^ (h >> 13)
+    h = (h * 0xC2B2AE35) & _M32
+    return h ^ (h >> 16)
+
+
+def _uniforms(seed_lo, seed_hi, futures: torch.Tensor, step: int) -> torch.Tensor:
+    """One uniform in (0, 1) per row for generated token ``step``: a hash of (seed, future index, step). The seed's
+    low and high 32 bits are integers or per-row tensors."""
+    h = _fmix32((futures * 0x9E3779B1 + step * 0x7FEB352D + seed_lo) & _M32)
+    h = _fmix32(h ^ seed_hi)
+    return (h.to(torch.float64) + 0.5) / 2.0**32
+
+
+def _batch_fits(model, config: CuriosityConfig, device):
+    """``fits(rows, context)``: whether ``rows`` futures whose longest context is ``context`` tokens fit in a batch.
+
+    At most ``generation_batch_size`` rows; on CUDA, their attention caches (context + ``max_new_tokens`` positions,
+    bf16) and a prefill chunk's activations within ~70% of the available memory: free memory plus what PyTorch has
+    reserved but not allocated (memory released by earlier batches stays reserved). On CPU, no memory bound.
+    """
+    cap = config.generation_batch_size
+    if device.type != "cuda":
+        return lambda rows, context: cap is None or rows <= cap
+    c = model.config
+    per_token = c.num_hidden_layers * 2 * c.num_key_value_heads * (c.hidden_size // c.num_attention_heads) * 2
+    per_row = 4 * _PREFILL_CHUNK * c.intermediate_size * 2 + 4 * c.vocab_size * 4
+
+    def fits(rows: int, context: int) -> bool:
+        if cap is not None and rows > cap:
+            return False
+        free, _ = torch.cuda.mem_get_info(device)
+        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        return rows * (per_token * (context + config.max_new_tokens) + per_row) <= 0.7 * free
+
+    return fits
+
+
+def _generate_rows(model, prompts, seeds, rows, config: CuriosityConfig, tables, fits, device):
+    """Futures for ``rows`` (prompt index, future index), in lockstep attempts; finished rows are dropped."""
+    codes, seconds, names = tables
+    pad = model.config.pad_token_id if model.config.pad_token_id is not None else 0
+    window, budget = config.generation_context - config.max_new_tokens, config.max_new_tokens
     horizon = config.horizon_days * 86400.0
-    window = config.generation_context - config.max_new_tokens
-    sequence = torch.tensor(prompt, dtype=torch.long, device=device).repeat(n, 1)
-    elapsed = torch.zeros(n, dtype=torch.float64, device=device)
-    active = torch.ones(n, dtype=torch.bool, device=device)
-    lengths = torch.zeros(n, dtype=torch.long, device=device)
-    reasons = ["token_budget"] * n
-    start = sequence.shape[1]
+    unique = sorted({i for i, _ in rows})
+    trimmed = {i: prompts[i][-window:] for i in unique}
+    longest = max(len(trimmed[i]) for i in unique)
+    count = len(rows)
+    buffer = torch.full((count, longest + config.max_attempts * budget), pad, dtype=torch.long, device=device)
+    starts = torch.empty(count, dtype=torch.long)
+    for r, (i, _) in enumerate(rows):
+        starts[r] = longest - len(trimmed[i])
+    for i in unique:
+        members = torch.tensor([r for r, (k, _) in enumerate(rows) if k == i], device=device)
+        buffer[members, longest - len(trimmed[i]) : longest] = torch.tensor(trimmed[i], dtype=torch.long, device=device)
+    starts = starts.to(device)
+    seed_lo = torch.tensor([seeds[i] & _M32 for i, _ in rows], dtype=torch.long, device=device)
+    seed_hi = torch.tensor([(seeds[i] >> 32) & _M32 for i, _ in rows], dtype=torch.long, device=device)
+    futures = torch.tensor([j for _, j in rows], dtype=torch.long, device=device)
+    state = {
+        "elapsed": torch.zeros(count, dtype=torch.float64, device=device),
+        "active": torch.ones(count, dtype=torch.bool, device=device),
+        "lengths": torch.zeros(count, dtype=torch.long, device=device),
+        "reason": torch.zeros(count, dtype=torch.long, device=device),  # 0: token budget
+    }
     for attempt in range(config.max_attempts):
-        if attempt == 0:  # every future starts from the same prompt: reuse its cache
-            cache = copy.deepcopy(prefill.past_key_values)
-            cache.batch_repeat_interleave(n)
-            output = SimpleNamespace(logits=prefill.logits.expand(n, -1, -1), past_key_values=cache)
-        else:
-            output = model(input_ids=sequence[:, -window:], use_cache=True, logits_to_keep=1)
-        for _ in range(config.max_new_tokens):
-            probabilities = torch.softmax(output.logits[:, -1].float() / config.temperature, dim=-1)
-            token = torch.multinomial(probabilities, 1, generator=generator)
-            sequence = torch.cat([sequence, token], dim=1)
-            lengths += active
-            elapsed += torch.where(active, seconds[token[:, 0]], 0.0)
-            for index in torch.nonzero(active).flatten().tolist():
-                reason = stop_ids.get(int(token[index, 0]))
-                if reason is None and float(elapsed[index]) > horizon:
-                    reason = "horizon"
-                if reason is not None:
-                    reasons[index] = reason
-                    active[index] = False
-            if not active.any():
-                break
-            output = model(input_ids=token, past_key_values=output.past_key_values, use_cache=True)
-        if not active.any():
+        live = torch.nonzero(state["active"]).flatten()
+        if live.numel() == 0:
             break
-    return [(sequence[i, start : start + int(lengths[i])].tolist(), reasons[i]) for i in range(n)]
+        end = longest + attempt * budget
+        begin = max(0, end - window)
+        size = 1
+        while size < live.numel() and fits(size + 1, end - begin):
+            size += 1
+        for part in torch.split(live, size):
+            _attempt(model, buffer, starts, part, begin, end, attempt * budget, seed_lo, seed_hi, futures, state,
+                     codes, seconds, horizon, config, device)
+    tokens, lengths, reason = buffer[:, longest:].cpu(), state["lengths"].tolist(), state["reason"].tolist()
+    return [(tokens[r, : lengths[r]].tolist(), names[reason[r]]) for r in range(count)]
+
+
+def _attempt(model, buffer, starts, part, begin: int, end: int, step0: int, seed_lo, seed_hi, futures, state, codes,
+             seconds, horizon: float, config: CuriosityConfig, device) -> None:
+    """One attempt for rows ``part``: re-prompt with columns ``begin:end`` of ``buffer`` (left padding masked), then
+    up to ``max_new_tokens`` tokens written from column ``end``; updates ``state`` for those rows."""
+    from transformers import StaticCache
+
+    span, budget = end - begin, config.max_new_tokens
+    context = buffer[part, begin:end]
+    valid = torch.arange(begin, end, device=device)[None, :] >= starts[part][:, None]
+    mask = torch.zeros((len(part), span + budget), dtype=torch.long, device=device)
+    mask[:, :span] = valid
+    positions = (valid.long().cumsum(1) - 1).clamp_(min=0)
+    cache = StaticCache(config=model.config, max_cache_len=span + budget)
+    for start in range(0, span, _PREFILL_CHUNK):
+        stop = min(start + _PREFILL_CHUNK, span)
+        output = model(input_ids=context[:, start:stop], attention_mask=mask[:, :stop],
+                       position_ids=positions[:, start:stop], past_key_values=cache,
+                       cache_position=torch.arange(start, stop, device=device), use_cache=True, logits_to_keep=1)
+    logits = output.logits[:, -1]
+    following = valid.sum(1)
+    elapsed, active = state["elapsed"][part], state["active"][part]
+    lengths, reason = state["lengths"][part], state["reason"][part]
+    lo, hi, index = seed_lo[part], seed_hi[part], futures[part]
+    for k in range(budget):
+        cdf = torch.cumsum(torch.softmax(logits.float() / config.temperature, dim=-1), dim=-1)
+        draw = (_uniforms(lo, hi, index, step0 + k) * cdf[:, -1].double()).float()
+        token = torch.searchsorted(cdf, draw[:, None]).clamp_(max=cdf.shape[1] - 1)[:, 0]
+        buffer[part, end + k] = token
+        lengths += active
+        elapsed += torch.where(active, seconds[token], 0.0)
+        code = codes[token]
+        code = torch.where((code == 0) & (elapsed > horizon), 1, code)
+        stopped = active & (code != 0)
+        reason = torch.where(stopped, code, reason)
+        active &= ~stopped
+        if k + 1 == budget or ((k + 1) % _CHECK_EVERY == 0 and not bool(active.any())):
+            break
+        mask[:, span + k] = 1
+        output = model(input_ids=token[:, None], attention_mask=mask[:, : span + k + 1],
+                       position_ids=(following + k)[:, None], past_key_values=cache,
+                       cache_position=torch.tensor([span + k], device=device), use_cache=True)
+        logits = output.logits[:, -1]
+    state["elapsed"][part], state["active"][part] = elapsed, active
+    state["lengths"][part], state["reason"][part] = lengths, reason

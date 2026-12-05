@@ -511,7 +511,7 @@ def test_step_logs_report_progress_without_patient_data(signal_run):
     from .conftest import SIGNAL_LOGS
 
     text = "\n".join(SIGNAL_LOGS)
-    for line in ("stage 1: context", "stage 2: context", "generating", "generation: 1/", "evaluating the task on",
+    for line in ("stage 1: context", "stage 2: context", "generating", "generation: 40/40 prediction times", "evaluating the task on",
                  "predictions:"):
         assert line in text, line
     predictions = pl.read_parquet(signal_run.artifacts["predict_zero_shot_materialized"] / "predictions.parquet")
@@ -523,11 +523,13 @@ def test_step_logs_report_progress_without_patient_data(signal_run):
         assert code not in text or len(code) < 4, code
 
 
-def test_generation_processes_the_prompt_once_and_keeps_only_last_logits():
+def test_generation_prefills_in_chunks_into_a_static_cache_with_last_logits(monkeypatch):
     config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
                              extension_epochs=0, max_new_tokens=8, max_attempts=2, n_samples=5,
                              generation_batch_size=2, horizon_days=1e9, device="cpu")
     model = _model.build_model(config, 12, 0).eval()
+    prompt = [1 + i % 11 for i in range(30)]
+    reference = _model.generate(model, prompt, config, 0, np.zeros(12), {})
     calls = []
     real = model.forward
 
@@ -536,13 +538,62 @@ def test_generation_processes_the_prompt_once_and_keeps_only_last_logits():
         calls.append((tuple(kwargs["input_ids"].shape), tuple(output.logits.shape)))
         return output
 
+    monkeypatch.setattr(_model, "_PREFILL_CHUNK", 7)
     model.forward = forward
-    futures = _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {})
+    futures = _model.generate(model, prompt, config, 0, np.zeros(12), {})
     assert len(futures) == 5 and all(len(tokens) == 16 and reason == "token_budget" for tokens, reason in futures)
-    prompts = [c for c in calls if c[0][1] > 1]
-    # One prefill of the prompt for all five futures, then one re-prompt per group (sizes 2, 2, 1) for attempt 2.
-    assert [c[0][0] for c in prompts] == [1, 2, 2, 1]
+    prompts = [shape for shape, _ in calls if shape[1] > 1]
+    # Batches of 2, 2 and 1 futures; per attempt the 30- then 38-token context in 7-token chunks (5 and 6 chunks).
+    assert max(shape[1] for shape in prompts) == 7 and sorted({shape[0] for shape in prompts}) == [1, 2]
+    assert len(prompts) == 3 * (5 + 6)
     assert all(logits[1] == 1 for _, logits in calls)  # never the logits of every prompt position
-    # Deterministic for a given seed and grouping.
+    assert futures == reference  # 7-token chunks give the same futures as 512-token chunks
     model.forward = real
-    assert _model.generate(model, [1, 2, 3, 4, 5, 6], config, 0, np.zeros(12), {}) == futures
+    for group in (1, 5, None):
+        regrouped = dataclasses.replace(config, generation_batch_size=group)
+        assert _model.generate(model, prompt, regrouped, 0, np.zeros(12), {}) == reference
+    assert _model.generate(model, prompt, config, 1, np.zeros(12), {}) != reference
+
+
+def test_futures_do_not_depend_on_batching_with_other_prompts():
+    """Prompts of different lengths share left-padded batches; each prompt's futures equal those generated alone."""
+    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
+                             extension_epochs=0, max_new_tokens=6, max_attempts=3, n_samples=4, horizon_days=0.5,
+                             device="cpu")
+    _model._seeded(0)  # the random model must not depend on earlier tests' RNG use
+    model = _model.build_model(config, 12, 0).eval()
+    seconds = np.full(12, 7200.0)  # two hours a token: the 0.5-day horizon is passed at the 7th token
+    seconds[[0, 5]] = 0.0
+    stops = {5: "death"}
+    prompts = [[1 + (i * 7) % 11 for i in range(length)] for length in (30, 13, 22, 61)]  # 61 > the 58-token window
+    seeds = [11, 2**40 + 3, 7, 2**63 + 5]
+    alone = [_model.generate(model, p, config, s, seconds, stops) for p, s in zip(prompts, seeds)]
+    for group in (None, 3, 7, 16):
+        batched = dataclasses.replace(config, generation_batch_size=group)
+        assert _model.generate_many(model, prompts, seeds, batched, seconds, stops) == alone, group
+    assert {reason for futures in alone for _, reason in futures} >= {"death", "horizon"}
+    done = []
+    _model.generate_many(model, prompts, seeds, dataclasses.replace(config, generation_batch_size=4), seconds, stops,
+                         lambda finished, total: done.append((finished, total)))
+    assert done[-1] == (4, 4) and [f for f, _ in done] == sorted(f for f, _ in done)
+
+
+def test_generation_stops_each_future_at_its_own_reason():
+    config = CuriosityConfig(capacity=1 / 12, num_layers=1, context_length=64, extension_warmup_epochs=0,
+                             extension_epochs=0, max_new_tokens=40, max_attempts=1, n_samples=64,
+                             horizon_days=1.0, device="cpu")
+    model = _model.build_model(config, 12, 0).eval()
+    seconds = np.zeros(12)
+    seconds[3] = 43200.0  # half a day: the second such token passes the 1-day horizon
+    futures = _model.generate(model, [1, 2], config, 0, seconds, {5: "death", 6: "end_of_record"})
+    for tokens, reason in futures:
+        if reason == "death":
+            assert tokens[-1] == 5 and 5 not in tokens[:-1]
+        elif reason == "end_of_record":
+            assert tokens[-1] == 6 and 6 not in tokens[:-1]
+        elif reason == "horizon":
+            assert tokens.count(3) == 3 and tokens[-1] == 3
+        else:
+            assert reason == "token_budget" and len(tokens) == 40
+        assert 5 not in tokens[:-1] and 6 not in tokens[:-1]
+    assert {"death", "end_of_record", "horizon"} <= {reason for _, reason in futures}
