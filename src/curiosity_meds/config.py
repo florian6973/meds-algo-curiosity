@@ -88,11 +88,23 @@ class CuriosityConfig(NNConfig):
     # fit in about 70% of the available GPU memory (no limit on CPU). An attempt's attention cache takes about
     # (context + max_new_tokens) x layers x 2 x hidden x 2 bytes per future in bf16 (Curiosity-S: 18 KB a token).
     # Draws do not depend on it: each token's random number is a hash of (key seed, future index, step).
+    # With generation_backend=sglang: futures per engine call (None: 8,192); SGLang batches inside a call.
     generation_batch_size: int | None = None
     temperature: float = 1.0
     max_new_tokens: int = 4000
     max_attempts: int = 5
     horizon_days: float = 365.0
+    # Generation engine (routine; speed only, IMPLEMENTATION_REPORT.md): "hf" runs this package's own loop;
+    # "sglang" runs the same procedure (attempts, left-truncated re-prompts, stop tokens, horizon) on SGLang's offline
+    # engine, CUDA only. SGLang is not a dependency of this package: see README "SGLang backend". With "sglang", futures
+    # are generated to the token budget of each attempt and cut at the horizon afterwards, and draws come from
+    # SGLang's sampler (same distribution, other draws than "hf"). sglang_deterministic seeds every future and makes
+    # results independent of batching (SGLang's deterministic inference; slower). The two engine settings are passed
+    # to SGLang when set: the fraction of GPU memory reserved for weights and KV cache, and the attention kernel.
+    generation_backend: str = "hf"
+    sglang_deterministic: bool = True
+    sglang_mem_fraction_static: float | None = None
+    sglang_attention_backend: str | None = None
 
     # Prediction: probability for a key none of whose futures resolves the task (flagged in unresolved_keys.arrow).
     fallback_probability: float = 0.5
@@ -153,3 +165,12 @@ class CuriosityConfig(NNConfig):
             raise ValueError("fallback_probability must be in [0, 1]")
         if self.device not in {"auto", "cpu", "cuda"}:
             raise ValueError("device must be auto, cpu or cuda")
+        if self.generation_backend not in {"hf", "sglang"}:
+            raise ValueError("generation_backend must be hf or sglang")
+        if self.generation_backend == "sglang":
+            if self.device == "cpu":
+                raise ValueError("generation_backend=sglang needs CUDA: set device to auto or cuda")
+            if self.sglang_mem_fraction_static is not None and not 0 < self.sglang_mem_fraction_static < 1:
+                raise ValueError("sglang_mem_fraction_static must be in (0, 1)")
+        elif (self.sglang_mem_fraction_static, self.sglang_attention_backend) != (None, None) or not self.sglang_deterministic:
+            raise ValueError("sglang_* settings apply to generation_backend=sglang only")

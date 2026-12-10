@@ -224,7 +224,6 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         config, data = self.config, request.data.directory
         vocabulary = _Vocabulary.load(data / "vocabulary.json")
         ids = vocabulary.ids
-        model = _model.load_model(request.pretrained.directory / "model", config)
         token_seconds = np.array([_token_seconds(t) if t.startswith("TIME//") else 0.0 for t in vocabulary.tokens])
         stop_ids = {ids[EOS]: "death", ids[BOS]: "end_of_record"}  # EOS follows only a death (0826 Sec. 2.2.2)
         keys = request.index.read().select(PREDICTION_KEYS).sort(PREDICTION_KEYS)
@@ -258,8 +257,29 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                 log.info("generation: %d/%d prediction times, %.0f s elapsed, %.1f s per prediction time, about %.0f s "
                          "left", done, total, elapsed, elapsed / done, elapsed / done * (total - done))
 
-        generated = _model.generate_many(model, [prompt for _, _, prompt in rows], seeds, config, token_seconds,
-                                         stop_ids, progress)
+        weights = request.pretrained.directory / "model"
+        if config.generation_backend == "sglang":
+            from . import _sglang
+
+            engine = _sglang.open_engine(weights, config, request.execution.seed)
+            try:
+                generated = _sglang.generate_many(engine, [prompt for _, _, prompt in rows], seeds, config,
+                                                  token_seconds, stop_ids, progress)
+            finally:
+                engine.shutdown()
+            backend = {"name": "sglang", "version": _sglang.version(), "deterministic": config.sglang_deterministic,
+                       "mem_fraction_static": config.sglang_mem_fraction_static,
+                       "attention_backend": config.sglang_attention_backend}
+            sampler = ("SGLang's deterministic sampler: Gumbel-max hashed from (sampling_seed, position), sampling_seed = "
+                       "sha256(key seed:future index:attempt); independent of generation_batch_size"
+                       if config.sglang_deterministic else "SGLang's sampler, unseeded per future; depends on scheduling")
+        else:
+            model = _model.load_model(weights, config)
+            generated = _model.generate_many(model, [prompt for _, _, prompt in rows], seeds, config, token_seconds,
+                                             stop_ids, progress)
+            backend = {"name": "hf"}
+            sampler = ("inverse CDF of a uniform hashed from (key seed, future index, step); independent of "
+                       "generation_batch_size")
         for (subject_id, prediction_time, prompt), seed, futures in zip(rows, seeds, generated):
             draws = np.random.default_rng(seed)
             for sample, (tokens, reason) in enumerate(futures):
@@ -279,10 +299,9 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
             "vocabulary": _payload(data)["vocabulary"],
             "n_samples": config.n_samples,
             "generation_batch_size": config.generation_batch_size,
+            "backend": backend,
             "sampling": {"temperature": config.temperature, "top_k": None, "top_p": None,
-                         "key_seed": "sha256(seed:subject_id:prediction_time_us)",
-                         "draws": "inverse CDF of a uniform hashed from (key seed, future index, step); "
-                                  "independent of generation_batch_size"},
+                         "key_seed": "sha256(seed:subject_id:prediction_time_us)", "draws": sampler},
             "horizon_days": config.horizon_days,
             "max_new_tokens": config.max_new_tokens, "max_attempts": config.max_attempts,
             "prompt": "BOS, demographics at the start of the visible timeline, events recorded at or before "
