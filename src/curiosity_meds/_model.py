@@ -304,7 +304,7 @@ def generate(model, prompt: list[int], config: CuriosityConfig, seed: int, token
 
 
 def generate_many(model, prompts: list[list[int]], seeds: list[int], config: CuriosityConfig, token_seconds: np.ndarray,
-                  stop_ids: dict[int, str], progress=None) -> list[list[tuple[list[int], str]]]:
+                  stop_ids: dict[int, str], progress=None, scope=None) -> list[list[tuple[list[int], str]]]:
     """``n_samples`` futures continuing each prompt at ``temperature`` (no top-k/top-p, paper Sec. 5.5).
 
     Up to ``max_attempts`` attempts of ``max_new_tokens`` each; every attempt re-prompts with the most recent
@@ -318,6 +318,11 @@ def generate_many(model, prompts: list[list[int]], seeds: list[int], config: Cur
     running are re-prompted. Stopping is decided on the device with a host check every ``_CHECK_EVERY`` tokens.
     Each token's random number is a hash of (prompt seed, future index, step), so futures depend neither on the
     batching nor on the other prompts. ``progress(done, total)`` is called after each batch.
+
+    ``scope``: optional ``(coverage, token_map, on_batch)``. Each step of each running future then also adds the
+    model's probability of every declared event to its SCOPE summary (``TorchScopeAccumulator``, on the generation
+    device), and ``on_batch(rows, summaries)`` receives each batch's ``(prompt index, future index)`` rows and their
+    ``ScopeBatch``. A future that ends in death covers every later time; any other covers its generated time.
     """
     device = next(model.parameters()).device
     n, window = config.n_samples, config.generation_context - config.max_new_tokens
@@ -337,8 +342,11 @@ def generate_many(model, prompts: list[list[int]], seeds: list[int], config: Cur
             while last < len(rows) and fits(last + 1 - first, min(len(prompts[rows[last][0]]), window)):
                 last += 1
             batch = rows[first:last]
-            for (i, j), future in zip(batch, _generate_rows(model, prompts, seeds, batch, config, tables, fits, device)):
+            futures, summaries = _generate_rows(model, prompts, seeds, batch, config, tables, fits, device, scope)
+            for (i, j), future in zip(batch, futures):
                 results[i][j] = future
+            if scope is not None:
+                scope[2](batch, summaries)
             first = last
             finished += sum(1 for _, j in batch if j == n - 1)  # prompts whose last future is done
             if progress is not None:
@@ -392,8 +400,9 @@ def _batch_fits(model, config: CuriosityConfig, device):
     return fits
 
 
-def _generate_rows(model, prompts, seeds, rows, config: CuriosityConfig, tables, fits, device):
-    """Futures for ``rows`` (prompt index, future index), in lockstep attempts; finished rows are dropped."""
+def _generate_rows(model, prompts, seeds, rows, config: CuriosityConfig, tables, fits, device, scope=None):
+    """Futures for ``rows`` (prompt index, future index), in lockstep attempts; finished rows are dropped. Returns the
+    futures and, with ``scope``, their SCOPE summaries."""
     codes, seconds, names = tables
     pad = model.config.pad_token_id if model.config.pad_token_id is not None else 0
     window, budget = config.generation_context - config.max_new_tokens, config.max_new_tokens
@@ -419,6 +428,11 @@ def _generate_rows(model, prompts, seeds, rows, config: CuriosityConfig, tables,
         "lengths": torch.zeros(count, dtype=torch.long, device=device),
         "reason": torch.zeros(count, dtype=torch.long, device=device),  # 0: token budget
     }
+    accumulator = None
+    if scope is not None:
+        from meds_algorithm.estimators.scope_torch import TorchScopeAccumulator
+
+        accumulator = TorchScopeAccumulator(scope[0], rows=count, device=device, tokens=scope[1])
     for attempt in range(config.max_attempts):
         live = torch.nonzero(state["active"]).flatten()
         if live.numel() == 0:
@@ -430,15 +444,21 @@ def _generate_rows(model, prompts, seeds, rows, config: CuriosityConfig, tables,
             size += 1
         for part in torch.split(live, size):
             _attempt(model, buffer, starts, part, begin, end, attempt * budget, seed_lo, seed_hi, futures, state,
-                     codes, seconds, horizon, config, device)
+                     codes, seconds, horizon, config, device, accumulator)
+    summaries = None
+    if accumulator is not None:
+        died = state["reason"] == names.index("death") if "death" in names else torch.zeros_like(state["active"])
+        covered = torch.where(died, torch.inf, state["elapsed"] / 3600.0)
+        summaries = accumulator.finish(covered)
     tokens, lengths, reason = buffer[:, longest:].cpu(), state["lengths"].tolist(), state["reason"].tolist()
-    return [(tokens[r, : lengths[r]].tolist(), names[reason[r]]) for r in range(count)]
+    return [(tokens[r, : lengths[r]].tolist(), names[reason[r]]) for r in range(count)], summaries
 
 
 def _attempt(model, buffer, starts, part, begin: int, end: int, step0: int, seed_lo, seed_hi, futures, state, codes,
-             seconds, horizon: float, config: CuriosityConfig, device) -> None:
+             seconds, horizon: float, config: CuriosityConfig, device, accumulator=None) -> None:
     """One attempt for rows ``part``: re-prompt with columns ``begin:end`` of ``buffer`` (left padding masked), then
-    up to ``max_new_tokens`` tokens written from column ``end``; updates ``state`` for those rows."""
+    up to ``max_new_tokens`` tokens written from column ``end``; updates ``state`` (and ``accumulator``, with the
+    distribution each running row's token is drawn from and the time an event at that step carries) for those rows."""
     from transformers import StaticCache
 
     span, budget = end - begin, config.max_new_tokens
@@ -459,10 +479,16 @@ def _attempt(model, buffer, starts, part, begin: int, end: int, step0: int, seed
     lengths, reason = state["lengths"][part], state["reason"][part]
     lo, hi, index = seed_lo[part], seed_hi[part], futures[part]
     for k in range(budget):
-        cdf = torch.cumsum(torch.softmax(logits.float() / config.temperature, dim=-1), dim=-1)
+        scaled = logits.float() / config.temperature
+        cdf = torch.cumsum(torch.softmax(scaled, dim=-1), dim=-1)
         draw = (_uniforms(lo, hi, index, step0 + k) * cdf[:, -1].double()).float()
         token = torch.searchsorted(cdf, draw[:, None]).clamp_(max=cdf.shape[1] - 1)[:, 0]
         buffer[part, end + k] = token
+        if accumulator is not None:  # one host sync per step: only running rows get a step
+            running = torch.nonzero(active).flatten()
+            if running.numel():
+                accumulator.update_from_logits(part[running], scaled[running], token[running],
+                                               elapsed[running] / 3600.0)
         lengths += active
         elapsed += torch.where(active, seconds[token], 0.0)
         code = codes[token]
