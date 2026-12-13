@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.1.6 (2026-12-13)
 
 - Optional SGLang generation backend: `generation_backend: sglang` runs `infer_trajectories`' procedure (attempts,
   left-truncated re-prompts, stop tokens, horizon) on SGLang's offline engine; `hf` (this package's loop) stays the
