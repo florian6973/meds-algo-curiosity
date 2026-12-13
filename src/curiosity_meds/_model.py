@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 _NOT_STAGE_1 = {
     "batch_size", "device", "checkpoint_dir", "extended_context_length", "extension_warmup_epochs", "extension_epochs",
     "n_samples", "generation_batch_size", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
+    "generation_backend", "sglang_deterministic", "sglang_mem_fraction_static", "sglang_attention_backend",
     "fallback_probability",
 }
 

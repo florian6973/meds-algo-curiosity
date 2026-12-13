@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+- Optional SGLang generation backend: `generation_backend: sglang` runs `infer_trajectories`' procedure (attempts,
+  left-truncated re-prompts, stop tokens, horizon) on SGLang's offline engine; `hf` (this package's loop) stays the
+  default. `sglang_deterministic` (default on) seeds each attempt of each future so results do not depend on batching;
+  `sglang_mem_fraction_static` and `sglang_attention_backend` are passed to SGLang. The horizon is applied after each
+  attempt. SGLang is not a dependency: see README "SGLang backend". The trajectories payload records the backend.
+
 ## 0.1.5 (2026-11-30)
 
 - Faster generation. On NWICU 0.1.4 took 29 minutes per prediction time (100 futures of ~1,800 tokens). Now:
