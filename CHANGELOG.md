@@ -11,6 +11,13 @@
 - `pretrain` keeps each split's sequences as one flat int32 token array with offsets instead of one int64 array per
   subject, and packs each epoch's windows directly in the shuffled order: about 8 instead of 24 bytes per training
   token. Same sequences, order, windows, batches and stage-1 checkpoint key as 0.1.6.
+- `infer_trajectories` accepts optional `external_task_criteria_file` / `external_predicates_file` and, when given,
+  first runs `predict_zero_shot_materialized`'s task check (`check_task_generable`: every predicate the task needs after
+  the prediction time must match some event the fitted vocabulary can generate), so a task that would fail it stops
+  in seconds with the same error and a non-zero exit, before the model is loaded or SGLang started (on the cluster such
+  tasks spent 6-21 GPU minutes generating first). Both steps call the same function, so they give the same verdict.
+  The futures do not depend on the task; without the arguments the step runs as before. The MEDS-DEV descriptor
+  (`algorithms/zero_shot_materialized/model.yaml`) passes `{task_criteria_path}` and `{predicates_path}` to it.
 
 ## 0.1.6 (2026-12-13)
 

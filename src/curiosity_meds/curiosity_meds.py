@@ -19,6 +19,7 @@ from meds_algorithm.requests import (
     PreprocessDataRequest,
     PretrainRequest,
 )
+from meds_algorithm.tasks.spec import TaskSpec
 
 from . import _model
 from ._tokenizer import BOS, EOS, PAD, _token_seconds, _Vocabulary, load_hierarchy
@@ -99,6 +100,43 @@ def _check_generable(task, vocabulary: _Vocabulary) -> None:
         )
 
 
+def check_task_generable(data_dir: Path, task: TaskSpec) -> None:
+    """The task check of ``predict_zero_shot_materialized``, on the prepared data's fitted vocabulary: raise the
+    ``_check_generable`` error when a predicate the task needs after the prediction time matches no generable event.
+
+    ``predict_zero_shot_materialized`` runs it in ``validate_inputs``; ``infer_trajectories`` runs the same check
+    before any generation when given the task files (``_early_task_check``), so both steps give the same verdict."""
+    _check_generable(_load_task(task), _Vocabulary.load(Path(data_dir) / "vocabulary.json"))
+
+
+# Optional infer_trajectories arguments, not part of its request (trajectories are task-independent): when given,
+# the task is checked before the model is loaded, so a task the vocabulary cannot express fails in seconds instead
+# of after generation.
+EARLY_TASK_ARGUMENTS = ("external_task_criteria_file", "external_predicates_file")
+
+
+def _early_task_check(step: str, arguments: dict) -> dict:
+    """Without the optional task files: run ``check_task_generable`` first when ``infer_trajectories`` gets them."""
+    if step != "infer_trajectories" or not any(key in arguments for key in EARLY_TASK_ARGUMENTS):
+        return arguments
+    arguments = dict(arguments)
+    criteria, predicates = (arguments.pop(key, None) for key in EARLY_TASK_ARGUMENTS)
+    if not criteria:
+        raise ValueError("external_predicates_file needs external_task_criteria_file")
+    if not arguments.get("input_data_dir"):
+        raise ValueError("requires input_data_dir=<path>")
+    check_task_generable(Path(arguments["input_data_dir"]), TaskSpec(criteria_file=criteria, predicates_file=predicates or None))
+    log.info("task check: the fitted vocabulary can generate every predicate the task needs after the prediction time")
+    return arguments
+
+
+class CuriosityRepository(AlgorithmRepository):
+    """``AlgorithmRepository`` whose ``infer_trajectories`` also accepts the task files for an early task check."""
+
+    def run(self, step: str, arguments: dict, *, profile=None):
+        return super().run(step, _early_task_check(step, arguments), profile=profile)
+
+
 def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:
     """Per key: positives / resolved futures (paper Eq. 2, extended to futures outside the task population).
 
@@ -159,8 +197,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
             covered = requested.join(counts, on=PREDICTION_KEYS, how="left")
             if covered["len"].null_count() or (covered["len"] != trajectories["n_samples"]).any():
                 raise ValueError("The trajectories do not cover every requested key with all samples")
-            vocabulary = _Vocabulary.load(request.data.directory / "vocabulary.json")
-            _check_generable(_load_task(request.task), vocabulary)
+            check_task_generable(request.data.directory, request.task)
 
     # ---- preprocess_data -----------------------------------------------------------------------------------
     def preprocess_data(self, request: PreprocessDataRequest) -> PayloadMetadata:
@@ -416,4 +453,4 @@ STUB_PROFILES: set[str] = set()
 
 
 def create_repository():
-    return AlgorithmRepository(IMPLEMENTATIONS, repo=Path(__file__).resolve().parents[2])
+    return CuriosityRepository(IMPLEMENTATIONS, repo=Path(__file__).resolve().parents[2])
