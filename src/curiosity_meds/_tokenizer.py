@@ -174,14 +174,40 @@ def _sub_token(depth: int, part: str) -> str:
     return f"SUB//{depth}//{part}"
 
 
-def _with_columns(frame: pl.LazyFrame) -> pl.LazyFrame:
+def _event_columns(frame: pl.LazyFrame) -> pl.LazyFrame:
+    """The event columns with their working types (absent optional columns as nulls)."""
     schema = frame.collect_schema()
     missing = [pl.lit(None, dtype=pl.String).alias(c) for c in _EVENT_COLUMNS if c not in schema]
     return frame.with_columns(missing).select(
         pl.col("subject_id").cast(pl.Int64), pl.col("time").cast(pl.Datetime("us")), pl.col("code").cast(pl.String),
         pl.col("numeric_value").cast(pl.Float64), pl.col("text_value").cast(pl.String),
         *(pl.col(c).cast(pl.String) for c in ATTRIBUTES),
-    ).with_row_index("_order")
+    )
+
+
+def _with_columns(frame: pl.LazyFrame) -> pl.LazyFrame:
+    return _event_columns(frame).with_row_index("_order")
+
+
+# Fitting streams the training split (polars' streaming engine): only aggregates are collected, never the split.
+# Exact per-code quantiles need all of a code's values, so codes are collected in batches of about this many values.
+_QUANTILE_BATCH_VALUES = 100_000_000
+
+
+def _stream(frame: pl.LazyFrame) -> pl.DataFrame:
+    return frame.collect(engine="streaming")
+
+
+def _batches(counts: dict[str, int], budget: int) -> list[list[str]]:
+    """Codes in order, grouped so a batch holds at most ``budget`` values (a larger code alone)."""
+    out, size = [], budget
+    for code, n in counts.items():
+        if size + n > budget:
+            out.append([])
+            size = 0
+        out[-1].append(code)
+        size += n
+    return out
 
 
 def _numeric() -> pl.Expr:
@@ -233,17 +259,29 @@ class _Vocabulary:
     @classmethod
     def fit(cls, train: pl.LazyFrame, config: CuriosityConfig, race: pl.LazyFrame | None,
             hierarchy: tuple[dict, ...] = ()) -> _Vocabulary:
-        rows = _with_columns(train).filter(pl.col("code") != BIRTH_CODE).collect()
-        timed = rows.filter(pl.col("time").is_not_null())
-        floor = max(config.min_code_count, config.min_code_share * timed.height)
+        """Fit on the training split without materializing it: lazy aggregates collected by the streaming engine
+        (per-code counts, kept text and attribute values, per-subject start times), then each kept numeric code's
+        values, a batch of codes at a time, for exact quantiles."""
+        rows = _event_columns(train).filter(pl.col("code") != BIRTH_CODE)
+        has = {c for c in ("text_value", *ATTRIBUTES) if c in train.collect_schema()}
+        text_row = pl.col("numeric_value").is_null() & pl.col("text_value").is_not_null()
+        per_code = _stream(rows.group_by("code").agg(
+            pl.len().alias("n"), pl.col("time").is_not_null().sum().alias("timed"),
+            _numeric().fill_null(False).sum().alias("numeric"), text_row.fill_null(False).sum().alias("text"),
+            pl.col("time").max().alias("last"),
+        )).sort("code")
+        floor = max(config.min_code_count, config.min_code_share * int(per_code["timed"].sum()))
 
-        def kept(values: pl.Series) -> list[str]:
-            """Values seen at least ``floor`` times (one threshold for codes, result and attribute values)."""
-            counts = values.drop_nulls().value_counts()
-            return sorted(counts.filter(pl.col("count") >= floor)[values.name].to_list())
+        def kept(column: str, where: pl.Expr) -> list[str]:
+            """Values of ``column`` seen at least ``floor`` times among the rows ``where`` holds (one threshold for
+            codes, result and attribute values)."""
+            if column not in has:
+                return []
+            counts = _stream(rows.filter(where & pl.col(column).is_not_null()).group_by(column).len())
+            return sorted(counts.filter(pl.col("len") >= floor)[column].to_list())
 
         # Whole codes, or (hierarchy) heads and depth-tagged sub-parts, each kept by the same threshold.
-        code_counts = dict(rows["code"].value_counts().iter_rows())
+        code_counts = dict(zip(per_code["code"].to_list(), per_code["n"].to_list()))
         splits = {code: split_code(code, hierarchy) for code in code_counts} if hierarchy else {}
         whole, heads, subs, joiners = {}, {}, {}, {}
         for code, n in code_counts.items():
@@ -263,24 +301,26 @@ class _Vocabulary:
         split_known = [code for code, split in splits.items() if split is not None and split[0] in known_heads]
         split_codes = sorted(code for code in split_known
                              if all((depth, part) in known_subs for depth, part in enumerate(splits[code][1], 1)))
-        in_vocabulary = rows.filter(pl.col("code").is_in([*codes, *split_known]))
-        numeric = in_vocabulary.filter(_numeric())
-        bucketed = numeric.group_by("code").len().filter(pl.col("len") >= config.min_bucket_observations)["code"]
-        text = in_vocabulary.filter(pl.col("numeric_value").is_null() & pl.col("text_value").is_not_null())
-        text_codes = kept(text["code"])
-        results = kept(text.filter(pl.col("code").is_in(text_codes))["text_value"])
-        attributes = [f"ATTR//{c.upper()}//{v}" for c in ATTRIBUTES for v in kept(in_vocabulary[c])]
+        in_vocabulary = per_code.filter(pl.col("code").is_in([*codes, *split_known]))
+        bucketed = in_vocabulary.filter((pl.col("numeric") > 0) & (pl.col("numeric") >= config.min_bucket_observations))
+        text_codes = sorted(in_vocabulary.filter((pl.col("text") > 0) & (pl.col("text") >= floor))["code"].to_list())
+        vocabulary_rows = pl.col("code").is_in(in_vocabulary["code"].implode())
+        results = kept("text_value", pl.col("code").is_in(text_codes) & text_row) if text_codes else []
+        attributes = [f"ATTR//{c.upper()}//{v}" for c in ATTRIBUTES for v in kept(c, vocabulary_rows)]
         quantiles = {}
-        if len(bucketed):
-            stats = numeric.filter(pl.col("code").is_in(bucketed.implode())).group_by("code").agg(
+        for batch in _batches(dict(zip(bucketed["code"].to_list(), bucketed["numeric"].to_list())), _QUANTILE_BATCH_VALUES):
+            values = _stream(rows.filter(pl.col("code").is_in(batch) & _numeric()).select("code", "numeric_value"))
+            stats = values.group_by("code").agg(
                 pl.col("numeric_value").min().alias("min"),
                 *(pl.col("numeric_value").quantile(level, "linear").alias(f"q{i}") for i, level in enumerate(LAB_LEVELS)),
                 pl.col("numeric_value").max().alias("max"),
             )
+            del values
             columns = ["min", *(f"q{i}" for i in range(len(LAB_LEVELS))), "max"]
-            quantiles = {row["code"]: tuple(float(row[c]) for c in columns) for row in stats.iter_rows(named=True)}
+            quantiles.update({row["code"]: tuple(float(row[c]) for c in columns) for row in stats.iter_rows(named=True)})
         races = sorted(_races(race.collect() if race is not None else None)["race"].unique().to_list())
-        starts = timed.group_by("subject_id").agg(pl.col("time").min())["time"].dt.year()
+        timed = rows.filter(pl.col("time").is_not_null())
+        starts = _stream(timed.group_by("subject_id").agg(pl.col("time").min()))["time"].dt.year()
         years = sorted({year_token(y) for y in range(int(starts.min()), int(starts.max()) + 1)}) if len(starts) else []
         tokens = (
             PAD, BOS, EOS, UNK,
@@ -293,7 +333,7 @@ class _Vocabulary:
             *(f"CODE//{head}" for head in kept_heads),
             *(_sub_token(depth, part) for depth, part in kept_subs),
         )
-        cutoff = timed["time"].max()
+        cutoff = per_code["last"].max()
         return cls(tuple(dict.fromkeys(tokens)), quantiles, tuple(text_codes),
                    (cutoff or datetime(1970, 1, 1)).isoformat(), tuple(hierarchy),
                    {head: joiners[head] for head in kept_heads}, tuple(split_codes))

@@ -1,5 +1,17 @@
 # Changes
 
+## 0.1.7 (unreleased)
+
+- `preprocess_data` fits the vocabulary without loading the training split: on MIMIC-IV (881M events) 0.1.6 collected
+  every train event in memory and was killed at 250 GB within two minutes. Per-code counts, the kept result and
+  attribute values, the per-subject start times and the race rows are now aggregated by polars' streaming engine,
+  and the exact value-bucket quantiles are computed a batch of codes at a time (about 100M values per batch; a larger
+  code alone), so peak memory follows the shards read concurrently and the largest batch, not the split. The
+  vocabulary is byte-identical to 0.1.6's (tested against the 0.1.6 fit on a synthetic multi-shard split).
+- `pretrain` keeps each split's sequences as one flat int32 token array with offsets instead of one int64 array per
+  subject, and packs each epoch's windows directly in the shuffled order: about 8 instead of 24 bytes per training
+  token. Same sequences, order, windows, batches and stage-1 checkpoint key as 0.1.6.
+
 ## 0.1.6 (2026-12-13)
 
 - SGLang backend: re-prompts keep `generation_context - max_new_tokens - 1` tokens, since SGLang rejects a request

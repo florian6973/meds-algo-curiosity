@@ -122,6 +122,20 @@ def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:
     )
 
 
+def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _model.Sequences:
+    """Every training sequence of a prepared split, in shard then subject order, as one flat int32 token array."""
+    tokens, lengths = [], []
+    for shard in sorted((data / "events" / split).rglob("*.parquet")):
+        subjects = pl.read_parquet(data / "subjects" / split / shard.relative_to(data / "events" / split))
+        column = vocabulary.sequences(pl.read_parquet(shard), subjects)["tokens"]
+        flat = column.explode(empty_as_null=False)  # a null sequence or token stays a null
+        if flat.null_count():
+            raise ValueError(f"A sequence of {shard} has a missing token")
+        lengths.append(column.list.len().to_numpy().astype(np.int64))
+        tokens.append(flat.to_numpy().astype(np.int32, copy=False))
+    return _model.Sequences.from_parts(tokens, lengths)
+
+
 class Curiosity(ZeroShotMaterializedAlgorithm):
     name = "curiosity_meds"
     config_type = CuriosityConfig
@@ -161,7 +175,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         train = pl.scan_parquet(_shards(request.meds_dir, "train"))
         has_race = config.race_column is not None and config.race_column in train.collect_schema()
         hierarchy = load_hierarchy(config.hierarchy_file) if config.hierarchy_file is not None else ()
-        vocabulary = _Vocabulary.fit(train, config, self._race(train) if has_race else None, hierarchy)
+        vocabulary = _Vocabulary.fit(train, config, self._race(self._race_rows(train)) if has_race else None, hierarchy)
         vocabulary.save(output / "vocabulary.json")
         counts = {}
         for split in splits:
@@ -186,6 +200,13 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         }, indent=1))
         return PayloadMetadata("curiosity-events", 2)
 
+    def _race_rows(self, frame: pl.LazyFrame) -> pl.LazyFrame:
+        """The rows recording a race (``subject_id, time`` and the race column), streamed out of a whole split so
+        :meth:`_race` then works on these few rows only."""
+        column = self.config.race_column
+        rows = frame.filter(pl.col(column).is_not_null()).select("subject_id", "time", column)
+        return rows.collect(engine="streaming").lazy()
+
     def _race(self, frame: pl.LazyFrame) -> pl.LazyFrame:
         """First recorded race per subject and its time (null for a static row); prompts use it only once visible."""
         column = self.config.race_column
@@ -199,18 +220,9 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         """Next-token pretraining on packed training sequences; tuning sequences only for early stopping."""
         data = request.data.directory
         vocabulary = _Vocabulary.load(data / "vocabulary.json")
-        ids = vocabulary.ids
-
-        def sequences(split: str) -> list[np.ndarray]:
-            out = []
-            for shard in sorted((data / "events" / split).rglob("*.parquet")):
-                subjects = pl.read_parquet(data / "subjects" / split / shard.relative_to(data / "events" / split))
-                rows = vocabulary.sequences(pl.read_parquet(shard), subjects)["tokens"].to_list()
-                out += [np.asarray(row, dtype=np.int64) for row in rows]
-            return out
-
+        train, tuning = (_training_sequences(vocabulary, data, split) for split in ("train", "tuning"))
         model, summary = _model.pretrain(
-            sequences("train"), sequences("tuning"), self.config, len(vocabulary.tokens), ids[PAD], request.execution.seed,
+            train, tuning, self.config, len(vocabulary.tokens), vocabulary.ids[PAD], request.execution.seed,
         )
         model.save_pretrained(request.output.directory / "model")
         (request.output.directory / "payload.json").write_text(json.dumps({

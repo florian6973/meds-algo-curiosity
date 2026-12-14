@@ -88,16 +88,64 @@ def load_model(directory: Path, config: CuriosityConfig):
     return model.to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32).eval()
 
 
-def _pack(sequences: list[np.ndarray], pad_id: int, length: int) -> np.ndarray:
-    """Dense packing (0226 Sec. 5.3.1): subjects concatenated (each starts with BOS, 0826 Sec. 2.2.1), cut into
-    ``length`` windows."""
-    if not sequences:
-        return np.empty((0, length), dtype=np.int64)
-    stream = np.concatenate(sequences).astype(np.int64)
-    windows = math.ceil(len(stream) / length)
-    padded = np.full(windows * length, pad_id, dtype=np.int64)
-    padded[: len(stream)] = stream
-    return padded.reshape(windows, length)
+class Sequences:
+    """Token sequences as one flat array and offsets (sequence ``i`` is ``tokens[offsets[i]:offsets[i + 1]]``): a few
+    bytes per token (int32 for a split's training sequences) rather than one numpy array per subject, and packing
+    writes the windows directly instead of concatenating copies."""
+
+    def __init__(self, tokens: np.ndarray, offsets: np.ndarray):
+        self.tokens, self.offsets = tokens, offsets
+
+    @classmethod
+    def from_parts(cls, tokens: list[np.ndarray], lengths: list[np.ndarray]) -> Sequences:
+        """From consecutive chunks: flat tokens and the lengths of the sequences they hold."""
+        flat = np.concatenate(tokens) if tokens else np.empty(0, dtype=np.int32)
+        sizes = np.concatenate(lengths) if lengths else np.empty(0, dtype=np.int64)
+        offsets = np.zeros(len(sizes) + 1, dtype=np.int64)
+        np.cumsum(sizes, out=offsets[1:])
+        if offsets[-1] != len(flat):
+            raise ValueError("sequence lengths do not add up to the tokens")
+        return cls(flat, offsets)
+
+    @classmethod
+    def of(cls, sequences) -> Sequences:
+        """``sequences`` itself, or the sequences of a list of arrays."""
+        if isinstance(sequences, Sequences):
+            return sequences
+        arrays = [np.asarray(s, dtype=np.int64) for s in sequences]
+        return cls.from_parts(arrays, [np.array([len(a) for a in arrays], dtype=np.int64)])
+
+    def __len__(self) -> int:
+        return len(self.offsets) - 1
+
+    def __getitem__(self, i: int) -> np.ndarray:
+        return self.tokens[self.offsets[i]: self.offsets[i + 1]]
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+    @property
+    def total(self) -> int:
+        return int(self.offsets[-1])
+
+
+def _windows(sequences: Sequences, length: int) -> int:
+    return math.ceil(sequences.total / length)
+
+
+def _pack(sequences: Sequences, pad_id: int, length: int, order: np.ndarray | None = None) -> np.ndarray:
+    """Dense packing (0226 Sec. 5.3.1): subjects (in ``order``, by default as stored) concatenated (each starts with
+    BOS, 0826 Sec. 2.2.1), cut into ``length`` windows, in the sequences' integer type (ids as int64 per batch)."""
+    total, tokens, offsets = sequences.total, sequences.tokens, sequences.offsets
+    padded = np.full(_windows(sequences, length) * length, pad_id, dtype=tokens.dtype)
+    if order is None:
+        padded[:total] = tokens
+    else:
+        cursor = 0
+        for start, end in zip(offsets[order].tolist(), offsets[np.asarray(order) + 1].tolist()):
+            padded[cursor: cursor + end - start] = tokens[start:end]
+            cursor += end - start
+    return padded.reshape(-1, length)
 
 
 def _loss(model, batch: torch.Tensor, pad_id: int, device: torch.device) -> torch.Tensor:
@@ -117,7 +165,7 @@ def _accumulate(model, chunk: np.ndarray, micro: int, pad_id: int, device: torch
     losses = []
     for start in range(0, len(chunk), micro):
         batch = chunk[start : start + micro]
-        loss = _loss(model, torch.from_numpy(batch), pad_id, device)
+        loss = _loss(model, torch.from_numpy(batch.astype(np.int64)), pad_id, device)
         (loss * len(batch) / len(chunk)).backward()
         losses.append(float(loss.detach()))
     return losses
@@ -143,30 +191,31 @@ def _evaluate(model, windows: np.ndarray, config: CuriosityConfig, pad_id: int, 
     total, count = 0.0, 0
     micro = micro or config.batch_size
     for start in range(0, len(windows), micro):
-        batch = torch.from_numpy(windows[start : start + micro])
+        batch = torch.from_numpy(windows[start : start + micro].astype(np.int64))
         tokens = int((batch[:, 1:] != pad_id).sum())
         total += float(_loss(model, batch, pad_id, device)) * tokens
         count += tokens
     return total / max(count, 1)
 
 
-def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: CuriosityConfig, vocab_size: int,
+def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.ndarray], config: CuriosityConfig, vocab_size: int,
              pad_id: int, seed: int):
     """Stage 1: AdamW with linear warmup then cosine decay to ``final_lr_ratio`` (0226: 10x decay) at
     ``context_length``; keep the epoch with the lowest tuning loss and stop after ``early_stopping_patience`` epochs
     without improvement. Stage 2 (0826 Sec. 3.2): ``extension_warmup_epochs`` plus ``extension_epochs``
     passes at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine)."""
+    train, tuning = Sequences.of(train), Sequences.of(tuning)
     _seeded(seed)
     device = _device(config)
     model = build_model(config, vocab_size, pad_id).to(device)
     rng = np.random.default_rng(seed)
     tuning_windows = _pack(tuning, pad_id, config.context_length)
-    windows_per_epoch = len(_pack(train, pad_id, config.context_length))
+    windows_per_epoch = _windows(train, config.context_length)
     steps_per_epoch = max(1, math.ceil(windows_per_epoch / config.sequences_per_step))
     total_steps = steps_per_epoch * config.max_epochs
     warmup = int(config.warmup_fraction * total_steps)
     log.info("pretraining on %s: %d parameters, %d training and %d tuning subjects, %d training tokens", device,
-             sum(p.numel() for p in model.parameters()), len(train), len(tuning), int(sum(len(s) for s in train)))
+             sum(p.numel() for p in model.parameters()), len(train), len(tuning), train.total)
 
     def schedule(step: int) -> float:
         if step < warmup:
@@ -197,7 +246,7 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
     for epoch in range(0 if resumed else config.max_epochs):
         model.train()
         order = rng.permutation(len(train))
-        windows = _pack([train[i] for i in order], pad_id, config.context_length)
+        windows = _pack(train, pad_id, config.context_length, order)
         train_loss = []
         progress = _Progress(f"stage 1 epoch {epoch + 1}/{config.max_epochs}", math.ceil(len(windows) / config.sequences_per_step),
                              config.sequences_per_step)
@@ -247,7 +296,7 @@ def pretrain(train: list[np.ndarray], tuning: list[np.ndarray], config: Curiosit
         "stage1_checkpoint": None if checkpoint is None else {"path": str(checkpoint), "reused": resumed},
         "best_tuning_loss": None if best_state is None else best,
         "parameters": sum(p.numel() for p in model.parameters()),
-        "train_tokens_per_epoch": int(sum(len(s) for s in train)),
+        "train_tokens_per_epoch": train.total,
         "device": str(device),
     }
     return model.cpu(), summary
@@ -261,7 +310,7 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
     lr = config.learning_rate * config.final_lr_ratio
     for group in optimizer.param_groups:
         group["lr"] = lr
-    windows_per_epoch = len(_pack(train, pad_id, length))
+    windows_per_epoch = _windows(train, length)
     steps_per_epoch = max(1, math.ceil(windows_per_epoch / config.sequences_per_step))
     passes = config.extension_warmup_epochs + config.extension_epochs
     total = max(1, math.ceil(passes * steps_per_epoch))
@@ -272,7 +321,7 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
     progress = _Progress("stage 2", total, config.sequences_per_step)
     model.train()
     while step < total and windows_per_epoch:
-        windows = _pack([train[i] for i in rng.permutation(len(train))], pad_id, length)
+        windows = _pack(train, pad_id, length, rng.permutation(len(train)))
         for start in range(0, len(windows), config.sequences_per_step):
             if step >= total:
                 break
