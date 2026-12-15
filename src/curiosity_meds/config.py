@@ -2,10 +2,12 @@
 it does not describe is unchanged from Curiosity-0226-1B (arXiv 2508.12104v3). "Routine" marks defaults the papers
 leave unspecified (IMPLEMENTATION_REPORT.md)."""
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import ClassVar
 
-from meds_algorithm import NNConfig
+from meds_algorithm import ScalableNNConfig
 
 # Model sizes: (layers, attention heads of 64 dimensions; MLP = 4 x width). small, medium and large are
 # Curiosity-0226 S/M/L (2508.12104v3 Table 3: 62M, 119M, 1B parameters at its 7,105-token vocabulary). xlarge is
@@ -15,7 +17,7 @@ SIZES = {"small": (6, 12), "medium": (12, 12), "large": (16, 32), "xlarge": (40,
 
 
 @dataclass(frozen=True, kw_only=True)
-class CuriosityConfig(NNConfig):
+class CuriosityConfig(ScalableNNConfig):
     """Curiosity settings.
 
     ``size`` preselects the architecture (``SIZES``: small, medium, large, xlarge); ``num_layers`` and
@@ -23,7 +25,19 @@ class CuriosityConfig(NNConfig):
     ``hidden = heads * head_dim``, ``intermediate = mlp_ratio * hidden``; depth is not scaled by ``capacity``.
     ``batch_size`` is sequences per device microbatch; ``sequences_per_step`` is reached by gradient accumulation.
     ``dropout`` is Qwen2's attention dropout (Qwen2 has no other dropout).
+
+    Scaling studies (``meds_algorithm.scaling``): ``n_params()`` counts every parameter of the Qwen2 model, tied
+    embeddings included (so it is the count the papers report); ``train_flops_per_token`` is 3 x the forward
+    FLOPs: 2 per weight of every matrix multiplication (the output projection included, the embedding lookup not)
+    plus 4 x layers x context x width for the attention scores and their weighted sum. Both need
+    ``vocabulary_size``, the fitted vocabulary of the dataset (``len(tokens)`` in the prepared data's
+    ``vocabulary.json``): pretraining replaces it with the fitted size, so set it only to plan runs.
+    A budget run (``train_flops_budget``) trains stage 1 only, for ``budget_steps`` optimizer steps of
+    ``sequences_per_step`` full windows, under a cosine schedule over exactly those steps; ``max_epochs``, early
+    stopping, stage 2 and checkpoints do not apply, and the final weights are kept.
     """
+
+    SCHEDULES: ClassVar[tuple[str, ...]] = ("cosine",)
 
     # NNConfig: routine defaults (papers: learning rate and batch size were swept, values not given).
     learning_rate: float = 6e-4
@@ -112,6 +126,9 @@ class CuriosityConfig(NNConfig):
     # Prediction: probability for a key none of whose futures resolves the task (flagged in unresolved_keys.arrow).
     fallback_probability: float = 0.5
 
+    # Scaling studies: the fitted vocabulary size, for parameter and FLOP counts before pretraining (see above).
+    vocabulary_size: int | None = None
+
     @property
     def layers(self) -> int:
         return self.num_layers if self.num_layers is not None else SIZES[self.size][0]
@@ -126,9 +143,68 @@ class CuriosityConfig(NNConfig):
         return self.num_heads * self.head_dim
 
     @property
+    def runs_stage_2(self) -> bool:
+        """Stage 2 (context extension) runs: it has passes to run and this is not a budget run."""
+        return bool(self.extension_warmup_epochs or self.extension_epochs) and not self.budget_mode
+
+    @property
     def generation_context(self) -> int:
         """Context available at inference: the extended length when stage 2 runs."""
-        return self.extended_context_length if self.extension_warmup_epochs or self.extension_epochs else self.context_length
+        return self.extended_context_length if self.runs_stage_2 else self.context_length
+
+    # ---- scaling interface (meds_algorithm.scaling.ScalableNNConfig) -----------------------------------------
+    def _vocabulary(self) -> int:
+        if self.vocabulary_size is None:
+            raise ValueError("parameter and FLOP counts need vocabulary_size: the number of tokens in the prepared "
+                             "data's vocabulary.json")
+        return self.vocabulary_size
+
+    def n_params(self) -> int:
+        """Qwen2ForCausalLM's parameters: tied embeddings, q/k/v projections with biases, output projection
+        without, a SwiGLU MLP (gate, up, down) and two RMSNorms per layer, and a final RMSNorm."""
+        h, layers, m = self.hidden_size, self.layers, self.mlp_ratio
+        per_layer = 4 * h * h + 3 * h + 3 * m * h * h + 2 * h
+        return self._vocabulary() * h + layers * per_layer + h
+
+    def train_flops_per_token(self, context: int | None = None) -> float:
+        context = self.training_context if context is None else context
+        h, layers = self.hidden_size, self.layers
+        matmul_weights = layers * (4 + 3 * self.mlp_ratio) * h * h + self._vocabulary() * h
+        return 3.0 * (2.0 * matmul_weights + 4.0 * layers * context * h)
+
+    @property
+    def training_context(self) -> int:
+        return self.context_length
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.hidden_size, self.layers
+
+    def with_shape(self, hidden: int, layers: int) -> "CuriosityConfig":
+        """``hidden`` must be a whole number of ``head_dim`` heads; sets ``reference_heads`` and ``num_layers``
+        with ``capacity`` 1."""
+        if hidden < self.head_dim or hidden % self.head_dim:
+            raise ValueError(f"hidden must be a positive multiple of head_dim ({self.head_dim})")
+        return replace(self, capacity=1.0, reference_heads=hidden // self.head_dim, num_layers=layers)
+
+    def config_for_params(self, n_params: float, *, aspect: float = 64.0, min_layers: int = 2,
+                          max_layers: int = 48) -> "CuriosityConfig":
+        """Closest to ``n_params`` (in log) among ``heads`` x ``head_dim`` widths with ``layers = clip(round(width /
+        aspect), min_layers, max_layers)``. The default aspect (64) is Curiosity-M's and -XL's width per layer; S
+        and L have 128."""
+        if n_params <= 0 or aspect <= 0 or not 1 <= min_layers <= max_layers:
+            raise ValueError("n_params and aspect must be positive and 1 <= min_layers <= max_layers")
+        best, heads = None, 1
+        while True:
+            hidden = heads * self.head_dim
+            candidate = self.with_shape(hidden, int(min(max_layers, max(min_layers, round(hidden / aspect)))))
+            count = candidate.n_params()
+            error = abs(math.log(count / n_params))
+            if best is None or error < best[0]:
+                best = (error, candidate)
+            if count > 4 * n_params:
+                return best[1]
+            heads += 1
 
     def validate(self):
         super().validate()
@@ -154,6 +230,8 @@ class CuriosityConfig(NNConfig):
             raise ValueError("extended_context_length must be at least context_length")
         if self.extension_warmup_epochs < 0 or self.extension_epochs < 0:
             raise ValueError("extension_warmup_epochs and extension_epochs must be nonnegative")
+        if self.vocabulary_size is not None and self.vocabulary_size < 1:
+            raise ValueError("vocabulary_size must be positive or None")
         if self.generation_context <= self.max_new_tokens:
             raise ValueError("the generation context must exceed max_new_tokens to leave room for the prompt")
         if self.downsample_hours is not None and self.downsample_hours <= 0:

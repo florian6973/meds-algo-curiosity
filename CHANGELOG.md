@@ -2,6 +2,19 @@
 
 ## 0.1.7 (unreleased)
 
+- Scaling studies: `CuriosityConfig` implements meds-algorithm's `ScalableNNConfig`. `n_params()` is the Qwen2
+  model's exact parameter count (tied embeddings included; tested against the instantiated model),
+  `train_flops_per_token(context)` counts 3 x forward FLOPs (matrix multiplications and attention), and
+  `config_for_params(n, aspect=64)` picks heads of `head_dim` and `layers = round(width / aspect)`. Both counts need
+  the new `vocabulary_size` (the fitted vocabulary's size; pretraining fills it in). Setting `train_flops_budget`
+  makes `pretrain` a budget run: stage 1 only, a cosine schedule over exactly the optimizer steps the budget buys
+  (passes over the data run back to back), no early stopping, the final weights kept, and `budget_evaluations`
+  tuning evaluations written to `scaling/run.json` for scale-ladder. `max_epochs`, stage 2 and checkpoints do not
+  apply to budget runs. Ordinary pretraining and stage-1 checkpoint keys are unchanged.
+- meds-algorithm pinned to an unreleased commit with the scaling interface (after 0.4.0a8); the MEDS-DEV descriptor
+  moves to 0.4.0a8's `profile`/`steps` format (`infer_trajectories` generates for `held_out`, the split MEDS-DEV
+  predicts by default, since only the predict step receives `{split}`).
+
 - `preprocess_data` fits the vocabulary without loading the training split: on MIMIC-IV (881M events) 0.1.6 collected
   every train event in memory and was killed at 250 GB within two minutes. Per-code counts, the kept result and
   attribute values, the per-subject start times and the race rows are now aggregated by polars' streaming engine,

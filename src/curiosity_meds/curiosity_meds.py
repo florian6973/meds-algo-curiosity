@@ -285,6 +285,16 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         data = request.data.directory
         vocabulary = _Vocabulary.load(data / "vocabulary.json")
         train, tuning = (_training_sequences(vocabulary, data, split) for split in ("train", "tuning"))
+        if self.config.budget_mode:  # scaling study: a fixed FLOP budget, curve in scaling/run.json
+            model, summary, curve = _model.pretrain_budget(
+                train, tuning, self.config, len(vocabulary.tokens), vocabulary.ids[PAD], request.execution.seed,
+            )
+            model.save_pretrained(request.output.directory / "model")
+            curve.write(request.output.directory)
+            (request.output.directory / "payload.json").write_text(json.dumps({
+                "vocabulary": _payload(data)["vocabulary"], "training": summary,
+            }, indent=1))
+            return PayloadMetadata("curiosity-qwen2", 2)
         checkpoints = self.config.checkpoint_dir or _default_checkpoint_dir(data)
         model, summary = _model.pretrain(
             train, tuning, self.config, len(vocabulary.tokens), vocabulary.ids[PAD], request.execution.seed,

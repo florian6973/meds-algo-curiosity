@@ -566,14 +566,10 @@ wheels = [
 
 [[package]]
 name = "meds-algorithm"
-version = "0.4.0a7"
-source = { registry = "https://pypi.org/simple" }
+version = "0.4.0a8"
+source = { git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649#911d68a7febbc46bc41d8518233a98bae9704649" }
 dependencies = [
     { name = "pyyaml" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/32/7d/81c12e0dd6bb3a13abfc841375e7ce607e95787a10b52f006f697b4fd4c5/meds_algorithm-0.4.0a7.tar.gz", hash = "sha256:51fab108fabcc7cd304471db6e504d29e09f5685a0f93c58284111dea49f6650", size = 200608, upload-time = "2026-11-25T03:25:06.496Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/46/42/c4816562c5f6730ca57752382bd1b16a7508166483382936a99e0a44fbca/meds_algorithm-0.4.0a7-py3-none-any.whl", hash = "sha256:033865a6b0c151de1d0d7554fec45349fbf6da9cbf9ba24b98e9c72a39d631ff", size = 110977, upload-time = "2026-11-25T03:25:05.066Z" },
 ]
 
 [package.optional-dependencies]
@@ -615,9 +611,9 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aces-relaxations", specifier = "==0.1.0" },
-    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", specifier = "==0.4.0a7" },
-    { name = "meds-algorithm", extras = ["data"], specifier = "==0.4.0a7" },
-    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", specifier = "==0.4.0a7" },
+    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649" },
+    { name = "meds-algorithm", extras = ["data"], git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649" },
+    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "torch", specifier = ">=2.6" },

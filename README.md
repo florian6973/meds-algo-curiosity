@@ -113,6 +113,26 @@ core's runner. It owns measurements, prediction validation, optional post-score 
 metadata and publication. Never publish from inside algorithm methods or write the reserved metadata files.
 Reopen fitted artifacts on each step. Test config/request round trips and execution in a fresh process.
 
+## Scaling studies
+
+`CuriosityConfig` implements meds-algorithm's optional scaling interface (`meds_algorithm.scaling`), so
+[scale-ladder](https://github.com/mmcdermott/scale-ladder) can size, cost and plan Curiosity runs and draw isoFLOP
+curves. A *budget run* trains stage 1 for a fixed number of FLOPs under a cosine schedule and writes its tuning-loss
+curve to `<pretrained>/scaling/run.json`:
+
+```bash
+curiosity-meds pretrain --profile zero_shot_materialized input_data_dir=... output_pretrained_algorithm_dir=... \
+  config_file=run.yaml
+```
+
+`run.yaml` is `configs/scaling/base.yaml` plus the run's `train_flops_budget`, `learning_rate`, `reference_heads`,
+`num_layers` and `capacity: 1.0`; scale-ladder's `--write-configs` writes these files for its suggested runs.
+
+Set `vocabulary_size` (the length of `tokens` in the prepared data's `vocabulary.json`) wherever parameter or FLOP
+counts are needed before pretraining. Only the `cosine` schedule exists, so each run gives one isoFLOP point (at its
+budget); an anytime schedule (`inv_sqrt` with weight averaging) would let one run serve every budget it passes.
+Budget runs do not checkpoint: keep them within one job's time limit.
+
 ## SGLang backend
 
 `infer_trajectories` generates with this package's own PyTorch loop (`generation_backend: hf`, the default). It can

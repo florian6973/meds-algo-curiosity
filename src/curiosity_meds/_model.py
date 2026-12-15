@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,8 @@ _NOT_STAGE_1 = {
     "n_samples", "generation_batch_size", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
     "generation_backend", "sglang_deterministic", "sglang_mem_fraction_static", "sglang_attention_backend",
     "fallback_probability",
+    # Scaling fields: absent from 0.1.7 checkpoints' keys; a budget run (train_flops_budget) never uses checkpoints.
+    "vocabulary_size", "train_flops_budget", "schedule", "budget_evaluations",
 }
 
 
@@ -353,12 +356,103 @@ def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.nd
     return model.cpu(), summary
 
 
+def pretrain_budget(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.ndarray], config: CuriosityConfig,
+                    vocab_size: int, pad_id: int, seed: int):
+    """A budget run (``config.train_flops_budget``) for scaling studies: stage 1 only, for ``budget_steps`` optimizer
+    steps of exactly ``sequences_per_step`` windows of ``context_length`` tokens (passes over the data run back to
+    back, each in its own permutation, so a step can span two passes), AdamW with linear warmup then cosine decay
+    to ``final_lr_ratio`` at the last step. The tuning loss is evaluated after the steps of ``evaluation_steps``; the
+    final weights are kept. FLOPs count every token of every window, padding included (it is computed).
+
+    Returns ``(model, summary, curve)``; ``curve`` is the ``TrainingCurve`` to write into the artifact."""
+    from meds_algorithm.scaling import TrainingCurve, budget_steps, evaluation_steps
+
+    config = replace(config, vocabulary_size=vocab_size)
+    train, tuning = Sequences.of(train), Sequences.of(tuning)
+    length = config.context_length
+    tuning_windows = _pack(tuning, pad_id, length)
+    if not len(tuning_windows):
+        raise ValueError("a budget run needs tuning sequences: its curve is the tuning loss")
+    if not _windows(train, length):
+        raise ValueError("a budget run needs training sequences")
+    _seeded(seed)
+    device = _device(config)
+    model = build_model(config, vocab_size, pad_id).to(device)
+    parameters = sum(p.numel() for p in model.parameters())
+    if parameters != config.n_params():
+        raise RuntimeError(f"CuriosityConfig.n_params() = {config.n_params()} but the model has {parameters}")
+    rng = np.random.default_rng(seed)
+    tokens_per_step = config.sequences_per_step * length
+    flops_per_step = config.train_flops_per_token() * tokens_per_step
+    total = budget_steps(config.train_flops_budget, flops_per_step)
+    evaluations = set(evaluation_steps(total, config.budget_evaluations, anytime=config.anytime))
+    warmup = int(config.warmup_fraction * total)
+
+    def schedule(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(1, total - warmup)
+        return config.final_lr_ratio + (1 - config.final_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress))
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
+    curve = TrainingCurve(config, seed=seed)
+    log.info("budget run on %s: %d parameters, %.3g FLOPs = %d optimizer steps of %d tokens (%.3g FLOPs each), "
+             "%.2f passes over %d training tokens, %d tuning evaluations, %s schedule", device, parameters,
+             config.train_flops_budget, total, tokens_per_step, flops_per_step,
+             total * tokens_per_step / max(1, _windows(train, length) * length), train.total, len(evaluations),
+             config.resolved_schedule)
+    if abs(total * flops_per_step / config.train_flops_budget - 1) > 0.02:
+        log.warning("budget run: %d whole optimizer steps spend %.1f%% of train_flops_budget; scaling tools use a "
+                    "fixed-schedule run only within 2%% of its budget (raise the budget or lower sequences_per_step)",
+                    total, 100 * total * flops_per_step / config.train_flops_budget)
+    if config.checkpoint_dir is not None:
+        log.warning("budget run: checkpoint_dir is ignored (budget runs do not checkpoint)")
+    history, pending, passes = [], np.empty((0, length), dtype=train.tokens.dtype), 0
+    progress = _Progress("budget run", total, config.sequences_per_step)
+    started = time.monotonic()
+    model.train()
+    for step in range(1, total + 1):
+        while len(pending) < config.sequences_per_step:
+            pending = np.concatenate([pending, _pack(train, pad_id, length, rng.permutation(len(train)))])
+            passes += 1
+        chunk, pending = pending[: config.sequences_per_step], pending[config.sequences_per_step :]
+        optimizer.zero_grad(set_to_none=True)
+        losses = _accumulate(model, chunk, config.batch_size, pad_id, device)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), config.gradient_clip)
+        optimizer.step()
+        scheduler.step()
+        progress.step(step, float(np.mean(losses)), scheduler.get_last_lr()[0])
+        if step in evaluations:
+            tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device)
+            model.train()
+            curve.record(step * flops_per_step, tuning_loss, tokens=step * tokens_per_step, step=step)
+            history.append({"step": step, "flops": step * flops_per_step, "train_loss": float(np.mean(losses)),
+                            "tuning_loss": tuning_loss})
+            log.info("budget run step %d/%d (%.3g FLOPs): tuning loss %.4f, %.0f s elapsed", step, total,
+                     step * flops_per_step, tuning_loss, time.monotonic() - started)
+    summary = {
+        "history": history,
+        "optimizer_steps": total,
+        "extension": None,
+        "stage1_checkpoint": None,
+        "best_tuning_loss": None,
+        "parameters": parameters,
+        "train_tokens_per_epoch": train.total,
+        "device": str(device),
+        "budget": {"train_flops_budget": config.train_flops_budget, "schedule": config.resolved_schedule,
+                   "flops_per_token": config.train_flops_per_token(), "tokens_per_step": tokens_per_step,
+                   "flops": total * flops_per_step, "passes_started": passes},
+    }
+    return model.cpu(), summary, curve
+
+
 def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: int, rng, device,
             checkpoint: Path | None = None) -> dict | None:
     """Stage 2: continue at the extended context for a warm-up fraction of a pass, then ``extension_epochs`` passes.
     With ``checkpoint``, the state is saved after every full pass (each pass draws its own permutation, so a resumed
     run continues identically) and deleted once stage 2 is done."""
-    if not (config.extension_warmup_epochs or config.extension_epochs):
+    if not config.runs_stage_2:
         return None
     length = config.extended_context_length
     lr = config.learning_rate * config.final_lr_ratio

@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 from pathlib import Path
 
@@ -20,10 +21,12 @@ def algorithm_case():
         root=Path(__file__).resolve().parents[1],
         name="curiosity_meds",
         create_repository=create_repository,
+        # vocabulary_size: parameter and FLOP counts, checked by the shared scaling-interface test.
         configurations=(
-            CuriosityConfig(),  # defaults: Curiosity-S size, two-stage context, n=100
-            TEST_CONFIG,
-            CuriosityConfig(capacity=2.0, race_column=None, horizon_days=730.0, n_samples=64, follow_up_days=0.0,
+            CuriosityConfig(vocabulary_size=7105),  # defaults: Curiosity-S size, two-stage context, n=100
+            dataclasses.replace(TEST_CONFIG, vocabulary_size=200),
+            CuriosityConfig(vocabulary_size=7105, train_flops_budget=1e17, budget_evaluations=10),
+            CuriosityConfig(vocabulary_size=7105, capacity=2.0, race_column=None, horizon_days=730.0, n_samples=64, follow_up_days=0.0,
                             extension_warmup_epochs=0.0, extension_epochs=0.0, min_code_count=1, downsample_hours=None),
         ),
         stub_profiles=STUB_PROFILES,

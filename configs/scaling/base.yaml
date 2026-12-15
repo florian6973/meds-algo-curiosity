@@ -1,0 +1,12 @@
+# Base CuriosityConfig for a scaling study (scale-ladder's `meds_algorithm` family, or by hand). Each run adds its
+# own train_flops_budget, learning_rate and shape (reference_heads, num_layers, capacity: 1.0) to these values.
+# vocabulary_size: number of tokens in the prepared data's vocabulary.json (len(tokens)), so parameter and FLOP
+# counts are right before pretraining; pretraining itself uses the fitted vocabulary.
+vocabulary_size: null  # TODO
+context_length: 8192
+sequences_per_step: 512
+batch_size: 8
+weight_decay: 0.1
+warmup_fraction: 0.01
+final_lr_ratio: 0.1
+budget_evaluations: 20

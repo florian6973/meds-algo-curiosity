@@ -14,8 +14,10 @@ license-files = ["LICENSE*"]
 requires-python = ">=3.12"
 dependencies = [
   "pyyaml>=6",
-  # 0.4.0a7: temporal-leakage conformance (0.4.0a6) and SLURM runs from an installed release.
-  "meds-algorithm[data]==0.4.0a7",
+  # Unreleased meds-algorithm with the scaling interface (McDermottHealthAI/meds-algorithm#32, after 0.4.0a8's
+  # profile/steps MEDS-DEV descriptors). Replace with the release that ships it before publishing: PyPI rejects
+  # direct references.
+  "meds-algorithm[data] @ git+https://github.com/McDermottHealthAI/meds-algorithm@911d68a7febbc46bc41d8518233a98bae9704649",
   # ACES evaluation of the task on real history + futures.
   "aces-relaxations==0.1.0",
   "numpy>=1.26",
@@ -25,9 +27,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-orchestration = ["meds-algorithm[orchestration]==0.4.0a7"]
+orchestration = ["meds-algorithm[orchestration] @ git+https://github.com/McDermottHealthAI/meds-algorithm@911d68a7febbc46bc41d8518233a98bae9704649"]
 # meds-evaluation is pinned to the version MEDS-DEV evaluates predictions with.
-test = ["meds-algorithm[conformance]==0.4.0a7"]
+test = ["meds-algorithm[conformance] @ git+https://github.com/McDermottHealthAI/meds-algorithm@911d68a7febbc46bc41d8518233a98bae9704649"]
 
 [project.urls]
 Repository = "https://github.com/florian6973/meds-algo-curiosity"
