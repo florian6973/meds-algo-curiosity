@@ -598,3 +598,25 @@ def test_generation_stops_each_future_at_its_own_reason():
             assert reason == "token_budget" and len(tokens) == 40
         assert 5 not in tokens[:-1] and 6 not in tokens[:-1]
     assert {"death", "end_of_record", "horizon"} <= {reason for _, reason in futures}
+
+
+def test_with_data_counts_the_training_windows(tmp_path, vocabulary):
+    """train_windows: the prepared train split's sequences packed into context_length windows, as pretraining packs
+    them (scaling studies derive a budget run's epochs from it)."""
+    data = tmp_path / "prepared"
+    data.mkdir()
+    vocabulary.save(data / "vocabulary.json")
+    events, subjects = vocabulary.events(TRAIN, _race(TRAIN), CONFIG)
+    for kind, table in (("events", events), ("subjects", subjects)):
+        (data / kind / "train").mkdir(parents=True)
+        table.write_parquet(data / kind / "train" / "0.parquet")
+    total = int(vocabulary.sequences(events, subjects)["tokens"].list.len().sum())
+    config = dataclasses.replace(CONFIG, context_length=16).with_data(data)
+    assert config.vocabulary_size == len(vocabulary.tokens)
+    assert config.train_windows == -(-total // 16) > 1
+    assert dataclasses.replace(CONFIG, context_length=8192).with_data(data).train_windows == -(-total // 8192)
+    (tmp_path / "vocabulary_only").mkdir()  # an artifact without events: the vocabulary size only
+    vocabulary.save(tmp_path / "vocabulary_only" / "vocabulary.json")
+    assert CONFIG.with_data(tmp_path / "vocabulary_only").train_windows is None
+    with pytest.raises(ValueError, match="train_windows"):
+        CuriosityConfig(train_windows=-1)

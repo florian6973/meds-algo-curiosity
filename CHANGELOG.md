@@ -1,5 +1,12 @@
 # Changes
 
+## 0.1.9 (2026-12-15)
+
+- Scaling studies: `CuriosityConfig.train_windows`, filled by `with_data` from a prepared artifact's train split: how
+  many `context_length`-token windows one pass of pretraining covers, so a budget run's epochs are its tokens /
+  (`train_windows` x `context_length`). Informational, never used in training. It is released with the vocabulary
+  size as a dataset value by smstl scaling sweeps.
+
 ## 0.1.8 (2026-12-15)
 
 - Scaling studies: `CuriosityConfig` implements meds-algorithm's `ScalableNNConfig`. `n_params()` is the Qwen2

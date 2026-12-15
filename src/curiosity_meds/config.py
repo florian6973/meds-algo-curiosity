@@ -129,6 +129,10 @@ class CuriosityConfig(ScalableNNConfig):
 
     # Scaling studies: the fitted vocabulary size, for FLOP counts (see above). Filled by with_data and pretraining.
     vocabulary_size: int | None = None
+    # Scaling studies: how many context_length-token windows one pass over the prepared train split has (so a budget
+    # run's tokens give its epochs: tokens / (train_windows x context_length)). Filled by with_data; informational,
+    # never used in training.
+    train_windows: int | None = None
 
     @property
     def layers(self) -> int:
@@ -160,9 +164,17 @@ class CuriosityConfig(ScalableNNConfig):
         return self.vocabulary_size
 
     def with_data(self, prepared_data_dir) -> "CuriosityConfig":
-        """This configuration with ``vocabulary_size`` from a ``preprocess_data`` artifact's ``vocabulary.json``."""
-        vocabulary = json.loads((Path(prepared_data_dir) / "vocabulary.json").read_text())
-        return replace(self, vocabulary_size=len(vocabulary["tokens"]))
+        """This configuration with the dataset values a ``preprocess_data`` artifact gives: ``vocabulary_size`` (from
+        ``vocabulary.json``) and, when the artifact has the train split's events, ``train_windows`` (the training
+        sequences packed into ``context_length`` windows, as pretraining packs them)."""
+        data = Path(prepared_data_dir)
+        vocabulary = json.loads((data / "vocabulary.json").read_text())
+        config = replace(self, vocabulary_size=len(vocabulary["tokens"]))
+        if (data / "events" / "train").is_dir():
+            from .curiosity_meds import training_windows
+
+            config = replace(config, train_windows=training_windows(data, self.context_length))
+        return config
 
     def n_params(self) -> int:
         """Qwen2ForCausalLM's non-embedding parameters: per layer q/k/v projections with biases, the attention
@@ -238,6 +250,8 @@ class CuriosityConfig(ScalableNNConfig):
             raise ValueError("extension_warmup_epochs and extension_epochs must be nonnegative")
         if self.vocabulary_size is not None and self.vocabulary_size < 1:
             raise ValueError("vocabulary_size must be positive or None")
+        if self.train_windows is not None and self.train_windows < 0:
+            raise ValueError("train_windows must be non-negative or None")
         if self.generation_context <= self.max_new_tokens:
             raise ValueError("the generation context must exceed max_new_tokens to leave room for the prompt")
         if self.downsample_hours is not None and self.downsample_hours <= 0:

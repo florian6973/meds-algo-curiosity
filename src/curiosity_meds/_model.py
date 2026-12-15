@@ -367,9 +367,10 @@ def pretrain_budget(train: Sequences | list[np.ndarray], tuning: Sequences | lis
     Returns ``(model, summary, curve)``; ``curve`` is the ``TrainingCurve`` to write into the artifact."""
     from meds_algorithm.scaling import TrainingCurve, budget_steps, evaluation_steps
 
-    config = replace(config, vocabulary_size=vocab_size)
     train, tuning = Sequences.of(train), Sequences.of(tuning)
     length = config.context_length
+    # the run's dataset values, as with_data gives them: recorded in its config (scaling/run.json)
+    config = replace(config, vocabulary_size=vocab_size, train_windows=_windows(train, length))
     tuning_windows = _pack(tuning, pad_id, length)
     if not len(tuning_windows):
         raise ValueError("a budget run needs tuning sequences: its curve is the tuning loss")
