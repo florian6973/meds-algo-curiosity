@@ -53,11 +53,13 @@ def generate_many(engine, prompts: list[list[int]], seeds: list[int], config: Cu
     Each attempt asks SGLang for up to ``max_new_tokens`` tokens at ``temperature`` (no top-k/top-p/min-p), stopping
     at a stop token; the horizon is applied afterwards: a future is cut after the token whose time passes the horizon
     (a stop token takes precedence, as in the "hf" loop). Futures still running are re-prompted with the most recent
-    ``generation_context - max_new_tokens`` tokens of prompt + future. Rows are sorted by prompt so the futures of a
+    ``generation_context - max_new_tokens - 1`` tokens of prompt + future (SGLang requires prompt + ``max_new_tokens``
+    to stay below the context length, so one token less than the "hf" loop keeps). Rows are sorted by prompt so the futures of a
     prompt share an engine call (SGLang's prefix cache then computes the prompt once). ``progress(done, total)`` is
     called after each call.
     """
-    n, window, budget = config.n_samples, config.generation_context - config.max_new_tokens, config.max_new_tokens
+    # SGLang rejects a request whose prompt + max_new_tokens reaches its context length (the "hf" loop allows it).
+    n, window, budget = config.n_samples, config.generation_context - config.max_new_tokens - 1, config.max_new_tokens
     horizon = config.horizon_days * 86400.0
     seconds = np.asarray(token_seconds, dtype=np.float64)
     stops = np.zeros(len(seconds), dtype=bool)

@@ -25,13 +25,17 @@ from .e2e import TEST_CONFIG, run_e2e
 
 class _ScriptEngine:
     """Emits ``pattern`` cyclically from each request's first new token, honoring ``max_new_tokens`` and
-    ``stop_token_ids`` as SGLang does; ``trim`` drops the matched stop token from ``output_ids``."""
+    ``stop_token_ids`` as SGLang does; ``trim`` drops the matched stop token from ``output_ids``. With ``context``, a
+    request whose prompt + ``max_new_tokens`` reaches it is rejected, as SGLang 0.5.9 does."""
 
-    def __init__(self, pattern, trim=False, finish=None):
-        self.pattern, self.trim, self.finish, self.calls = pattern, trim, finish, []
+    def __init__(self, pattern, trim=False, finish=None, context=None):
+        self.pattern, self.trim, self.finish, self.context, self.calls = pattern, trim, finish, context, []
 
     def generate(self, input_ids, sampling_params):
         self.calls.append((input_ids, sampling_params))
+        for ids, params in zip(input_ids, sampling_params):
+            if self.context is not None and len(ids) + params["max_new_tokens"] >= self.context:
+                raise ValueError("Requested token count exceeds the model's maximum context length")
         outputs = []
         for params in sampling_params:
             stops, new = set(params["stop_token_ids"] or ()), []
@@ -109,14 +113,15 @@ def test_attempts_reprompt_with_the_window_and_cut_at_the_horizon(trim):
     config = _config(max_new_tokens=4, max_attempts=3, n_samples=2, horizon_days=2.5 / 24)
     seconds = np.zeros(8)
     seconds[2] = 3600.0  # an hour a token: the third such token passes the 2.5-hour horizon
-    prompt = list(range(1, 8)) * 9  # 63 tokens > the 60-token window
-    engine = _ScriptEngine([1, 2], trim=trim)
+    prompt = list(range(1, 8)) * 9  # 63 tokens > the 59-token window (64 - 4 new tokens - 1, as SGLang requires)
+    engine = _ScriptEngine([1, 2], trim=trim, context=config.generation_context)
     (futures,) = _sglang.generate_many(engine, [prompt], [7], config, seconds, {5: "death"})
     assert futures == [([1, 2, 1, 2, 1, 2], "horizon")] * 2  # cut inside the second attempt, after the crossing token
     assert len(engine.calls) == 2
     (first, params), (second, _) = engine.calls
-    assert first == [prompt[-60:]] * 2 and second == [(prompt[-60:] + [1, 2, 1, 2])[-60:]] * 2
-    assert all(len(ids) == 60 for ids in second)
+    assert config.generation_context == 64
+    assert first == [prompt[-59:]] * 2 and second == [(prompt[-59:] + [1, 2, 1, 2])[-59:]] * 2
+    assert all(len(ids) == 59 for ids in second)
     assert params[0] == {"max_new_tokens": 4, "temperature": 1.0, "top_p": 1.0, "top_k": -1, "min_p": 0.0,
                          "stop_token_ids": [5], "sampling_seed": _sglang.future_seed(7, 0, 0)}
 

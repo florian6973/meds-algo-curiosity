@@ -1,7 +1,10 @@
 # Changes
 
-## Unreleased
+## 0.1.6 (2026-12-13)
 
+- SGLang backend: re-prompts keep `generation_context - max_new_tokens - 1` tokens, since SGLang rejects a request
+  whose prompt + `max_new_tokens` reaches the context length (first GPU run: a 12,384-token prompt + 4,000 at a
+  16,384 context). The "hf" loop keeps one token more.
 - Optional SGLang generation backend: `generation_backend: sglang` runs `infer_trajectories`' procedure (attempts,
   left-truncated re-prompts, stop tokens, horizon) on SGLang's offline engine; `hf` (this package's loop) stays the
   default. `sglang_deterministic` (default on) seeds each attempt of each future so results do not depend on batching;
