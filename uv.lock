@@ -566,8 +566,8 @@ wheels = [
 
 [[package]]
 name = "meds-algorithm"
-version = "0.4.0a8"
-source = { git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649#911d68a7febbc46bc41d8518233a98bae9704649" }
+version = "0.4.0a9"
+source = { git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=7c51fd975d14374d523d02dfdffd5485d0e273ad#7c51fd975d14374d523d02dfdffd5485d0e273ad" }
 dependencies = [
     { name = "pyyaml" },
 ]
@@ -611,9 +611,9 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aces-relaxations", specifier = "==0.1.0" },
-    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649" },
-    { name = "meds-algorithm", extras = ["data"], git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649" },
-    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=911d68a7febbc46bc41d8518233a98bae9704649" },
+    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=7c51fd975d14374d523d02dfdffd5485d0e273ad" },
+    { name = "meds-algorithm", extras = ["data"], git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=7c51fd975d14374d523d02dfdffd5485d0e273ad" },
+    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=7c51fd975d14374d523d02dfdffd5485d0e273ad" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "torch", specifier = ">=2.6" },

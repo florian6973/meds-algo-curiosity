@@ -1,8 +1,7 @@
 # Base CuriosityConfig for a scaling study (scale-ladder's `meds_algorithm` family, or by hand). Each run adds its
 # own train_flops_budget, learning_rate and shape (reference_heads, num_layers, capacity: 1.0) to these values.
-# vocabulary_size: number of tokens in the prepared data's vocabulary.json (len(tokens)), so parameter and FLOP
-# counts are right before pretraining; pretraining itself uses the fitted vocabulary.
-vocabulary_size: null  # TODO
+# The vocabulary size (for FLOP counts) is not set here: scale-ladder reads it from the study's prepared_data
+# (CuriosityConfig.with_data), and pretraining uses the fitted vocabulary.
 context_length: 8192
 sequences_per_step: 512
 batch_size: 8

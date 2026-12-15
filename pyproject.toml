@@ -14,10 +14,10 @@ license-files = ["LICENSE*"]
 requires-python = ">=3.12"
 dependencies = [
   "pyyaml>=6",
-  # Unreleased meds-algorithm with the scaling interface (McDermottHealthAI/meds-algorithm#32, after 0.4.0a8's
-  # profile/steps MEDS-DEV descriptors). Replace with the release that ships it before publishing: PyPI rejects
-  # direct references.
-  "meds-algorithm[data] @ git+https://github.com/McDermottHealthAI/meds-algorithm@911d68a7febbc46bc41d8518233a98bae9704649",
+  # Unreleased meds-algorithm with the scaling interface (McDermottHealthAI/meds-algorithm#32, on top of 0.4.0a9,
+  # so MEDS-DEV descriptors use 0.4.0a8's profile/steps format). Replace with the release that ships it before
+  # publishing: PyPI rejects direct references.
+  "meds-algorithm[data] @ git+https://github.com/McDermottHealthAI/meds-algorithm@7c51fd975d14374d523d02dfdffd5485d0e273ad",
   # ACES evaluation of the task on real history + futures.
   "aces-relaxations==0.1.0",
   "numpy>=1.26",
@@ -27,9 +27,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-orchestration = ["meds-algorithm[orchestration] @ git+https://github.com/McDermottHealthAI/meds-algorithm@911d68a7febbc46bc41d8518233a98bae9704649"]
+orchestration = ["meds-algorithm[orchestration] @ git+https://github.com/McDermottHealthAI/meds-algorithm@7c51fd975d14374d523d02dfdffd5485d0e273ad"]
 # meds-evaluation is pinned to the version MEDS-DEV evaluates predictions with.
-test = ["meds-algorithm[conformance] @ git+https://github.com/McDermottHealthAI/meds-algorithm@911d68a7febbc46bc41d8518233a98bae9704649"]
+test = ["meds-algorithm[conformance] @ git+https://github.com/McDermottHealthAI/meds-algorithm@7c51fd975d14374d523d02dfdffd5485d0e273ad"]
 
 [project.urls]
 Repository = "https://github.com/florian6973/meds-algo-curiosity"

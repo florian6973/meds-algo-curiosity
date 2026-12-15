@@ -2,6 +2,7 @@
 it does not describe is unchanged from Curiosity-0226-1B (arXiv 2508.12104v3). "Routine" marks defaults the papers
 leave unspecified (IMPLEMENTATION_REPORT.md)."""
 
+import json
 import math
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,12 +27,12 @@ class CuriosityConfig(ScalableNNConfig):
     ``batch_size`` is sequences per device microbatch; ``sequences_per_step`` is reached by gradient accumulation.
     ``dropout`` is Qwen2's attention dropout (Qwen2 has no other dropout).
 
-    Scaling studies (``meds_algorithm.scaling``): ``n_params()`` counts every parameter of the Qwen2 model, tied
-    embeddings included (so it is the count the papers report); ``train_flops_per_token`` is 3 x the forward
-    FLOPs: 2 per weight of every matrix multiplication (the output projection included, the embedding lookup not)
-    plus 4 x layers x context x width for the attention scores and their weighted sum. Both need
-    ``vocabulary_size``, the fitted vocabulary of the dataset (``len(tokens)`` in the prepared data's
-    ``vocabulary.json``): pretraining replaces it with the fitted size, so set it only to plan runs.
+    Scaling studies (``meds_algorithm.scaling``): ``n_params()`` counts the Qwen2 model's non-embedding parameters
+    (every parameter but the tied token embedding, so the papers' counts minus vocabulary x width);
+    ``train_flops_per_token`` is 3 x the forward FLOPs: 2 per weight of every matrix multiplication (the tied output
+    projection included, the embedding lookup not) plus 4 x layers x context x width for the attention scores and
+    their weighted sum. The FLOPs need ``vocabulary_size``, the dataset's fitted vocabulary: ``with_data`` reads it
+    from a prepared-data artifact, and pretraining fills it in, so it is not set by hand.
     A budget run (``train_flops_budget``) trains stage 1 only, for ``budget_steps`` optimizer steps of
     ``sequences_per_step`` full windows, under a cosine schedule over exactly those steps; ``max_epochs``, early
     stopping, stage 2 and checkpoints do not apply, and the final weights are kept.
@@ -126,7 +127,7 @@ class CuriosityConfig(ScalableNNConfig):
     # Prediction: probability for a key none of whose futures resolves the task (flagged in unresolved_keys.arrow).
     fallback_probability: float = 0.5
 
-    # Scaling studies: the fitted vocabulary size, for parameter and FLOP counts before pretraining (see above).
+    # Scaling studies: the fitted vocabulary size, for FLOP counts (see above). Filled by with_data and pretraining.
     vocabulary_size: int | None = None
 
     @property
@@ -155,16 +156,21 @@ class CuriosityConfig(ScalableNNConfig):
     # ---- scaling interface (meds_algorithm.scaling.ScalableNNConfig) -----------------------------------------
     def _vocabulary(self) -> int:
         if self.vocabulary_size is None:
-            raise ValueError("parameter and FLOP counts need vocabulary_size: the number of tokens in the prepared "
-                             "data's vocabulary.json")
+            raise ValueError("FLOP counts need vocabulary_size: use with_data(<prepared data directory>)")
         return self.vocabulary_size
 
+    def with_data(self, prepared_data_dir) -> "CuriosityConfig":
+        """This configuration with ``vocabulary_size`` from a ``preprocess_data`` artifact's ``vocabulary.json``."""
+        vocabulary = json.loads((Path(prepared_data_dir) / "vocabulary.json").read_text())
+        return replace(self, vocabulary_size=len(vocabulary["tokens"]))
+
     def n_params(self) -> int:
-        """Qwen2ForCausalLM's parameters: tied embeddings, q/k/v projections with biases, output projection
-        without, a SwiGLU MLP (gate, up, down) and two RMSNorms per layer, and a final RMSNorm."""
+        """Qwen2ForCausalLM's non-embedding parameters: per layer q/k/v projections with biases, the attention
+        output projection without, a SwiGLU MLP (gate, up, down) and two RMSNorms; and a final RMSNorm. The tied
+        token embedding (vocabulary x width) is not counted."""
         h, layers, m = self.hidden_size, self.layers, self.mlp_ratio
         per_layer = 4 * h * h + 3 * h + 3 * m * h * h + 2 * h
-        return self._vocabulary() * h + layers * per_layer + h
+        return layers * per_layer + h
 
     def train_flops_per_token(self, context: int | None = None) -> float:
         context = self.training_context if context is None else context

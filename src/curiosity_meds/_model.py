@@ -379,8 +379,9 @@ def pretrain_budget(train: Sequences | list[np.ndarray], tuning: Sequences | lis
     device = _device(config)
     model = build_model(config, vocab_size, pad_id).to(device)
     parameters = sum(p.numel() for p in model.parameters())
-    if parameters != config.n_params():
-        raise RuntimeError(f"CuriosityConfig.n_params() = {config.n_params()} but the model has {parameters}")
+    if parameters != config.n_params() + vocab_size * config.hidden_size:  # n_params excludes the tied embedding
+        raise RuntimeError(f"CuriosityConfig.n_params() = {config.n_params()} non-embedding parameters, but the model "
+                           f"has {parameters} with a {vocab_size} x {config.hidden_size} embedding")
     rng = np.random.default_rng(seed)
     tokens_per_step = config.sequences_per_step * length
     flops_per_step = config.train_flops_per_token() * tokens_per_step
@@ -440,7 +441,7 @@ def pretrain_budget(train: Sequences | list[np.ndarray], tuning: Sequences | lis
         "parameters": parameters,
         "train_tokens_per_epoch": train.total,
         "device": str(device),
-        "budget": {"train_flops_budget": config.train_flops_budget, "schedule": config.resolved_schedule,
+        "budget": {"non_embedding_parameters": config.n_params(), "train_flops_budget": config.train_flops_budget, "schedule": config.resolved_schedule,
                    "flops_per_token": config.train_flops_per_token(), "tokens_per_step": tokens_per_step,
                    "flops": total * flops_per_step, "passes_started": passes},
     }

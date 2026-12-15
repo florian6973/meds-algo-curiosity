@@ -25,29 +25,37 @@ TINY = dict(capacity=1 / 12, num_layers=1, batch_size=2, sequences_per_step=4, c
     {"size": "large", "num_layers": 2},
     {"capacity": 1 / 12, "num_layers": 1, "mlp_ratio": 2},
 ])
-def test_n_params_counts_the_instantiated_qwen2_model(overrides):
-    config = CuriosityConfig(vocabulary_size=7105, **overrides)
+def test_n_params_counts_the_instantiated_qwen2_model_without_its_embedding(overrides):
+    config = CuriosityConfig(**overrides)
     model = _model.build_model(config, 7105, 0)
-    assert config.n_params() == sum(p.numel() for p in model.parameters())
+    embedding = model.get_input_embeddings().weight
+    assert embedding.shape == (7105, config.hidden_size) and model.lm_head.weight is embedding  # tied
+    assert config.n_params() == sum(p.numel() for p in model.parameters()) - embedding.numel()
 
 
-def test_curiosity_s_has_the_papers_62m_parameters_and_six_n_flops():
+def test_curiosity_s_flops_count_the_output_projection():
     config = CuriosityConfig(vocabulary_size=7105)
-    assert config.n_params() == pytest.approx(62e6, rel=0.02)
-    # Matrix weights dominate at Curiosity-S; attention adds 12 x layers x context x width per token.
     h, layers, context = 768, 6, 8192
+    assert config.n_params() + 7105 * h == pytest.approx(62e6, rel=0.02)  # the paper counts the embedding
+    # 6 FLOPs per matrix weight, the tied output projection included; attention adds 12 x layers x context x width.
     attention = 3 * 4 * layers * context * h
-    assert config.train_flops_per_token() - attention == pytest.approx(6 * config.n_params(), rel=0.01)
+    assert config.train_flops_per_token() - attention == pytest.approx(6 * (config.n_params() + 7105 * h), rel=0.01)
+    # At small widths the output projection is most of the compute: why the FLOPs need the vocabulary.
+    small = CuriosityConfig(vocabulary_size=7105, reference_heads=2, num_layers=2)
+    head = 6 * 7105 * small.hidden_size
+    assert head / small.train_flops_per_token(1) > 0.6
     assert config.train_flops_per_token(2 * context) - config.train_flops_per_token() == attention
 
 
-def test_counts_need_the_vocabulary_size():
-    with pytest.raises(ValueError, match="vocabulary_size"):
-        CuriosityConfig().n_params()
-    with pytest.raises(ValueError, match="vocabulary_size"):
+def test_flops_take_the_vocabulary_from_the_prepared_data(tmp_path):
+    assert CuriosityConfig().n_params() > 0  # no dataset dependence
+    with pytest.raises(ValueError, match="with_data"):
         CuriosityConfig().train_flops_per_token()
     with pytest.raises(ValueError, match="vocabulary_size"):
         CuriosityConfig(vocabulary_size=0)
+    (tmp_path / "vocabulary.json").write_text(json.dumps({"tokens": [f"t{i}" for i in range(321)], "quantiles": {}}))
+    config = CuriosityConfig().with_data(tmp_path)
+    assert config.vocabulary_size == 321 and config == CuriosityConfig(vocabulary_size=321)
 
 
 def test_shape_labels_and_sizing_follow_heads_of_head_dim():
@@ -59,7 +67,7 @@ def test_shape_labels_and_sizing_follow_heads_of_head_dim():
         config.with_shape(1000, 8)
     for target in (1e6, 1e7, 1e8, 1e9):
         sized = config.config_for_params(target)
-        assert abs(math.log(sized.n_params() / target)) < math.log(1.5), (target, sized.shape)
+        assert abs(math.log(sized.n_params() / target)) < math.log(2), (target, sized.shape)
         hidden, layers = sized.shape
         assert hidden % 64 == 0 and layers == min(48, max(2, round(hidden / 64)))
     deep = config.config_for_params(1e8, aspect=32, max_layers=12)
@@ -111,7 +119,7 @@ def test_budget_run_trains_to_its_flops_with_a_cosine_to_the_end(monkeypatch):
     assert rates[-1] == pytest.approx(1e-3 * (0.1 + 0.45 * (1 + math.cos(math.pi * 6 / 7))))
     assert [p["step"] for p in curve.points] == [2, 5, 7]  # evenly spaced for a cosine schedule
     assert curve.points[-1]["flops"] == pytest.approx(budget)
-    assert summary["parameters"] == curve.config.n_params() == sum(p.numel() for p in model.parameters())
+    assert summary["parameters"] == curve.config.n_params() + 10 * 64 == sum(p.numel() for p in model.parameters())
     with pytest.raises(ValueError, match="tuning"):
         _model.pretrain_budget(train, [], config, 10, 0, seed=0)
 
@@ -141,8 +149,8 @@ def test_pretrain_step_writes_the_scaling_run(tmp_path):
                    profile="zero_shot_materialized")
     run = assert_training_curve(tmp_path / "pretrained")
     vocabulary = json.loads((tmp_path / "data" / "vocabulary.json").read_text())
-    tokens = vocabulary["tokens"] if isinstance(vocabulary, dict) else vocabulary
-    assert run["config"]["vocabulary_size"] == len(tokens)
+    assert run["config"]["vocabulary_size"] == len(vocabulary["tokens"])
+    assert CuriosityConfig.from_dict(run["config"]) == config.with_data(tmp_path / "data")
     assert run["stages"] == [{"hidden": 64, "layers": 1, "seq_len": 32, "flops_frac": 1.0}]
     assert run["options"] == {"schedule": "cosine"} and run["budget"] == 5e9 and not run["anytime"]
     assert len(run["curve"]) == 4 and read_training_curve(tmp_path / "pretrained" / RUN_FILE) == run

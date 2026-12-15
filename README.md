@@ -128,8 +128,9 @@ curiosity-meds pretrain --profile zero_shot_materialized input_data_dir=... outp
 `run.yaml` is `configs/scaling/base.yaml` plus the run's `train_flops_budget`, `learning_rate`, `reference_heads`,
 `num_layers` and `capacity: 1.0`; scale-ladder's `--write-configs` writes these files for its suggested runs.
 
-Set `vocabulary_size` (the length of `tokens` in the prepared data's `vocabulary.json`) wherever parameter or FLOP
-counts are needed before pretraining. Only the `cosine` schedule exists, so each run gives one isoFLOP point (at its
+`n_params()` counts non-embedding parameters; the FLOP count includes the tied output projection, which is most of
+the compute at small widths, so it needs the dataset's vocabulary size: `with_data(<preprocess_data artifact>)`
+reads it from `vocabulary.json` (scale-ladder does this from its study's `prepared_data`). Only the `cosine` schedule exists, so each run gives one isoFLOP point (at its
 budget); an anytime schedule (`inv_sqrt` with weight averaging) would let one run serve every budget it passes.
 Budget runs do not checkpoint: keep them within one job's time limit.
 
