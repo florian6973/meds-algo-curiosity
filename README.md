@@ -113,6 +113,29 @@ core's runner. It owns measurements, prediction validation, optional post-score 
 metadata and publication. Never publish from inside algorithm methods or write the reserved metadata files.
 Reopen fitted artifacts on each step. Test config/request round trips and execution in a fresh process.
 
+## Scaling studies
+
+`CuriosityConfig` implements meds-algorithm's optional scaling interface, so
+[scale-ladder](https://github.com/mmcdermott/scale-ladder) can plan Curiosity runs and draw isoFLOP curves. The
+workflow (environment, prepared data, study file, rounds of planning and training) is model-agnostic: follow
+[Scaling studies](https://meds-algorithm.readthedocs.io/en/latest/scaling/) with `curiosity-meds`,
+`--profile zero_shot_materialized` and `curiosity_meds.config:CuriosityConfig`. Curiosity supplies:
+
+- `configs/scaling/base.yaml`: the base configuration (32 sequences of 8,192 tokens per optimizer step, so a
+  1e15-FLOP run of the smallest model gets about 240 steps);
+- scale-ladder's `studies/curiosity.yaml`: a study with run budgets 1e15, 1e16 and 1e17.
+
+What Curiosity counts and does:
+
+- `n_params()`: non-embedding parameters (every parameter but the tied token embedding). FLOPs per token include the
+  tied output projection, most of the compute at small widths, so they need the vocabulary size:
+  `with_data(<preprocess_data artifact>)` reads it from `vocabulary.json`, and pretraining fills it in.
+- `config_for_params(n, aspect=64, min_layers=2, max_layers=48)`: heads of `head_dim`, `layers = round(width / aspect)`.
+- A budget run (`train_flops_budget`) trains stage 1 only, under a cosine schedule over exactly the steps the budget
+  buys, without early stopping, and writes `<pretrained>/scaling/run.json`. Only `cosine` exists, so each run is one
+  isoFLOP point; an anytime schedule (`inv_sqrt` with weight averaging) would let one run serve every budget it
+  passes. Budget runs do not checkpoint: keep each within one job's time limit.
+
 ## SGLang backend
 
 `infer_trajectories` generates with this package's own PyTorch loop (`generation_backend: hf`, the default). It can

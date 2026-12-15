@@ -1,0 +1,13 @@
+# Base CuriosityConfig for a scaling study (scale-ladder's `meds_algorithm` family, or by hand). Each run adds its
+# own train_flops_budget, learning_rate and shape (reference_heads, num_layers, capacity: 1.0) to these values.
+# The vocabulary size (for FLOP counts) is not set here: scale-ladder reads it from the study's prepared_data
+# (CuriosityConfig.with_data), and pretraining uses the fitted vocabulary.
+context_length: 8192
+# 32 sequences per step, not the paper's 512: a ladder starts at 1e15 FLOPs, where 512 x 8,192-token sequences
+# buy 0-15 optimizer steps; 32 give ~240 steps to a 0.13M-parameter model at 1e15 and ~600 to 34M at 1e17.
+sequences_per_step: 32
+batch_size: 8
+weight_decay: 0.1
+warmup_fraction: 0.01
+final_lr_ratio: 0.1
+budget_evaluations: 20
