@@ -4,8 +4,8 @@
 
 - SCOPE estimator (`zero_shot_estimator: scope`, README "SCOPE estimator"): summaries kept on the generation device
   during sampling (meds-algorithm's `TorchScopeAccumulator`), coverage from a YAML file or derived from the task,
-  and a task adapter for label windows at a fixed start that end at a fixed horizon or at an event. Requires
-  meds-algorithm's `scope` extra (unreleased: taken from meds-algorithm's main at 6f6f3c56, where #27 was merged).
+  and a task adapter for label windows at a fixed start that end at a fixed horizon or at an event.
+  Requires the `scope` extra of `meds-algorithm==0.4.0a9` (meds-algorithm#27).
   The task's coverage comes from the same `external_task_criteria_file` / `external_predicates_file` that
   `infer_trajectories` already accepts for its early task check (0.1.7); `scope_coverage_file` or
   `scope_task_criteria_file` / `scope_predicates_file` in the configuration take precedence. SCOPE needs the

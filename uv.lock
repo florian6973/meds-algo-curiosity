@@ -566,10 +566,14 @@ wheels = [
 
 [[package]]
 name = "meds-algorithm"
-version = "0.4.0a8"
-source = { git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1#6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" }
+version = "0.4.0a9"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/68/ed/b39d95cd69acac5fb57f59a191e20f2127298b13c39560168f3823e1717e/meds_algorithm-0.4.0a9.tar.gz", hash = "sha256:3ced6b9532b42774b5ea624f80c4f2770ee191c19be8b5907f363d17ce6e0818", size = 235649, upload-time = "2026-12-15T14:28:59.8Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/55/64/0ea478f445bbb668d95c2fb56b7c1ba839a6cf14e30a5cfb82968ebf612a/meds_algorithm-0.4.0a9-py3-none-any.whl", hash = "sha256:70275dd79824c1e9641d96c1f532775d2c24b08f0485d95fc3fd4e3938c24452", size = 132907, upload-time = "2026-12-15T14:28:58.298Z" },
 ]
 
 [package.optional-dependencies]
@@ -616,9 +620,9 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aces-relaxations", specifier = "==0.1.0" },
-    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" },
-    { name = "meds-algorithm", extras = ["data", "scope"], git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" },
-    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" },
+    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", specifier = "==0.4.0a9" },
+    { name = "meds-algorithm", extras = ["data", "scope"], specifier = "==0.4.0a9" },
+    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", specifier = "==0.4.0a9" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "torch", specifier = ">=2.6" },
