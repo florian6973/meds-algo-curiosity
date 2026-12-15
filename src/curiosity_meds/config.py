@@ -112,6 +112,18 @@ class CuriosityConfig(NNConfig):
     # Prediction: probability for a key none of whose futures resolves the task (flagged in unresolved_keys.arrow).
     fallback_probability: float = 0.5
 
+    # Zero-shot estimator. "mc": positives / resolved futures (paper Eq. 2). "scope": SCOPE (arXiv 2602.03730,
+    # meds_algorithm.estimators) from the same futures: generation also keeps, per future, running sums of the
+    # model's probability of the task's events at every step (README "SCOPE estimator"). SCOPE needs its coverage
+    # (events, horizons, window-ending events) before generation: from scope_coverage_file (a ScopeCoverage YAML), or
+    # derived from the task given by scope_task_criteria_file and scope_predicates_file, or else from the task files
+    # passed to infer_trajectories (external_task_criteria_file, external_predicates_file). Generation does not read
+    # the task otherwise, nor any label. SCOPE needs generation_backend=hf.
+    zero_shot_estimator: str = "mc"
+    scope_coverage_file: Path | None = None
+    scope_task_criteria_file: Path | None = None
+    scope_predicates_file: Path | None = None
+
     @property
     def layers(self) -> int:
         return self.num_layers if self.num_layers is not None else SIZES[self.size][0]
@@ -168,6 +180,11 @@ class CuriosityConfig(NNConfig):
             raise ValueError("fallback_probability must be in [0, 1]")
         if self.device not in {"auto", "cpu", "cuda"}:
             raise ValueError("device must be auto, cpu or cuda")
+        if self.zero_shot_estimator not in {"mc", "scope"}:
+            raise ValueError("zero_shot_estimator must be mc or scope")
+        if self.zero_shot_estimator == "scope" and self.hierarchy_file is not None:
+            raise ValueError("zero_shot_estimator=scope needs whole-code tokens: a hierarchy_file splits codes into "
+                             "several tokens, which a SCOPE event (a set of single tokens) cannot express")
         if self.generation_backend not in {"hf", "sglang"}:
             raise ValueError("generation_backend must be hf or sglang")
         if self.generation_backend == "sglang":
@@ -177,3 +194,6 @@ class CuriosityConfig(NNConfig):
                 raise ValueError("sglang_mem_fraction_static must be in (0, 1)")
         elif (self.sglang_mem_fraction_static, self.sglang_attention_backend) != (None, None) or not self.sglang_deterministic:
             raise ValueError("sglang_* settings apply to generation_backend=sglang only")
+        if self.zero_shot_estimator == "scope" and self.generation_backend != "hf":
+            raise ValueError("zero_shot_estimator=scope needs generation_backend=hf: SCOPE's per-step summaries are "
+                             "accumulated inside this package's own decoding loop, which the SGLang backend does not run")

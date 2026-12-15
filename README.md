@@ -82,6 +82,39 @@ distribution. Tests run in CI; publishing is an explicit workflow dispatch after
 A command that consumes predicates records their absolute path and SHA-256 digest in its manifest.
 Predicates do not imply a standard feature representation.
 
+## SCOPE estimator
+
+`zero_shot_estimator: scope` replaces each future's 0/1 outcome by SCOPE ([arXiv 2602.03730](https://arxiv.org/abs/2602.03730),
+`meds_algorithm.estimators`): the sum, over the steps of the task's window, of the model's probability that the step emits
+the target, up to the target's first occurrence. It is unbiased for the same quantity as the Monte Carlo estimate, with
+lower variance from the same futures, because a step's time is known before it is sampled (time advances only through time
+tokens). The futures are unchanged: SCOPE is computed from the distribution each token is drawn from, during generation.
+
+- **Coverage, before generation.** `infer_trajectories` keeps, per future, one running sum per declared event and boundary
+  (`trajectories/scope_summaries/`). The events come from `scope_coverage_file` (YAML: `events: {name: [codes]}`, where a
+  code `regex:<pattern>` matches the vocabulary's codes; `horizons_hours`; `window_end_events`), or are derived from the
+  task: `scope_task_criteria_file` and `scope_predicates_file` if set, otherwise the `external_task_criteria_file` and
+  `external_predicates_file` passed to `infer_trajectories` for its early task check (MEDS-DEV's `model.yaml` passes
+  them). Generation reads no label.
+- **HF backend only.** The summaries are accumulated inside this package's decoding loop, so `zero_shot_estimator: scope`
+  needs `generation_backend: hf`; with `sglang` the configuration is rejected when loaded.
+- **Task windows.** The label window must start a fixed time after the prediction time and end a fixed time later or at
+  the next occurrence of a predicate: MEDS-DEV's mortality, length-of-stay, ICU-transfer and readmission shapes. The task's
+  other criteria are checked by ACES on each future, as for Monte Carlo, and the futures that fail them are rejected
+  (`accepted_samples`), so both estimates are P(label | the future stays in the task population).
+- **Not covered: value bounds and `and(...)`.** A SCOPE event is a set of single tokens, whose probabilities the step's
+  logits give. A lab result is two tokens here, the code and then a value bucket, so "hemoglobin below 7" at a step needs
+  P(code) x P(bucket below 7 | code), and the second factor needs a forward pass on the code that was not necessarily
+  sampled. `and(...)` needs several codes at one time. These tasks (the `abnormal_lab` family) fail with
+  `ScopeCoverageError`; use `zero_shot_estimator: mc`. A `hierarchy_file` splits codes into several tokens and is
+  rejected for the same reason.
+- **Outputs.** `predictions.parquet` holds the SCOPE probability; `scope_estimates.arrow` both estimates and the SCOPE
+  variance per key; `scope_query.json` the query and coverage digest; `relaxations.yaml` the SCOPE ledger. Keys with no
+  resolved future keep `fallback_probability`, as with Monte Carlo.
+- **Reusing a pretrained model.** Generation and estimator settings (`n_samples`, `max_new_tokens`, `horizon_days`,
+  `temperature`, the generation backend, the SCOPE settings, ...) may differ from pretraining's: `validate_inputs`
+  compares only the fitted ones.
+
 ## Implementing the algorithm
 
 Read [AGENTS.md](AGENTS.md), [SPEC.md](SPEC.md), and

@@ -1,5 +1,21 @@
 # Changes
 
+## 0.1.8 (unreleased)
+
+- SCOPE estimator (`zero_shot_estimator: scope`, README "SCOPE estimator"): summaries kept on the generation device
+  during sampling (meds-algorithm's `TorchScopeAccumulator`), coverage from a YAML file or derived from the task,
+  and a task adapter for label windows at a fixed start that end at a fixed horizon or at an event.
+  Requires the `scope` extra of `meds-algorithm==0.4.0a9` (meds-algorithm#27).
+  The task's coverage comes from the same `external_task_criteria_file` / `external_predicates_file` that
+  `infer_trajectories` already accepts for its early task check (0.1.7); `scope_coverage_file` or
+  `scope_task_criteria_file` / `scope_predicates_file` in the configuration take precedence. SCOPE needs the
+  `hf` generation backend: `zero_shot_estimator: scope` with `generation_backend: sglang` is rejected when the
+  configuration is loaded.
+- Inference-only settings (generation, including the backend and the `sglang_*` settings, and the estimator) may
+  now differ from the pretrained model's configuration.
+- `algorithms/zero_shot_materialized/model.yaml` uses MEDS-DEV's `profile`/`steps` format (checked by
+  meds-algorithm's conformance suite).
+
 ## 0.1.7 (unreleased)
 
 - `preprocess_data` fits the vocabulary without loading the training split: on MIMIC-IV (881M events) 0.1.6 collected

@@ -22,7 +22,7 @@ from meds_algorithm.requests import (
 )
 from meds_algorithm.tasks.spec import TaskSpec
 
-from . import _model
+from . import _model, _scope
 from ._tokenizer import BOS, EOS, PAD, _token_seconds, _Vocabulary, load_hierarchy
 from .config import CuriosityConfig
 
@@ -132,10 +132,26 @@ def _early_task_check(step: str, arguments: dict) -> dict:
 
 
 class CuriosityRepository(AlgorithmRepository):
-    """``AlgorithmRepository`` whose ``infer_trajectories`` also accepts the task files for an early task check."""
+    """``AlgorithmRepository`` whose ``infer_trajectories`` also accepts the task files: for an early task check and,
+    with ``zero_shot_estimator=scope``, to declare SCOPE's coverage from the task."""
 
     def run(self, step: str, arguments: dict, *, profile=None):
-        return super().run(step, _early_task_check(step, arguments), profile=profile)
+        task = [arguments.get(key) for key in EARLY_TASK_ARGUMENTS] if step == "infer_trajectories" else [None, None]
+        arguments = _early_task_check(step, arguments)
+        if not task[0]:
+            return super().run(step, arguments, profile=profile)
+        # AlgorithmRepository.run, with the task files as SCOPE's coverage source when the configuration declares none.
+        from meds_algorithm.algorithms import request_type
+
+        profile = self.select_profile(profile)
+        arguments = dict(arguments)
+        implementation = self.implementations[profile]
+        config_file = arguments.pop("config_file", None)
+        config = implementation.config_type.from_file(config_file) if config_file else implementation.config_type()
+        config = _scope.with_task_files(config, *task)
+        evaluation = arguments.pop("external_evaluation_labels_dir", None)
+        return self.runner.run(implementation(config), step, request_type(profile, step).from_arguments(arguments),
+                               profile=profile, evaluation_labels_dir=evaluation)
 
 
 def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:
@@ -206,7 +222,14 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
     config_type = CuriosityConfig
 
     def validate_inputs(self, request) -> None:
-        super().validate_inputs(request)
+        # Core's check, except that inference-only settings (generation, estimator) may differ from pretraining's.
+        for _, artifact in request.artifact_inputs():
+            if artifact.kind.value.endswith("algorithm"):
+                producer = artifact.read_manifest().get("algorithm", {})
+                recorded = {k: v for k, v in (producer.get("config") or {}).items() if k not in _scope.INFERENCE_ONLY}
+                current = {k: v for k, v in self.config.to_dict().items() if k not in _scope.INFERENCE_ONLY}
+                if producer.get("name") != self.name or recorded != current:
+                    raise ValueError("Fitted algorithm/configuration mismatch; load its recorded configuration")
         if isinstance(request, PretrainRequest | InferTrajectoriesRequest | PredictZeroShotMaterializedRequest):
             _check_format(request.data, DATA_FORMAT)
         if isinstance(request, InferTrajectoriesRequest):
@@ -343,8 +366,26 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                 log.info("generation: %d/%d prediction times, %.0f s elapsed, %.1f s per prediction time, about %.0f s "
                          "left", done, total, elapsed, elapsed / done, elapsed / done * (total - done))
 
+        output = request.output.directory
+        coverage = _scope.load_coverage(config, vocabulary.codes())
+        scope = None
+        if coverage is not None:
+            shards = []
+
+            def write_summaries(batch, summaries) -> None:
+                from meds_algorithm.estimators import write_scope_summaries_batch
+
+                write_scope_summaries_batch(
+                    output, coverage, subject_ids=[rows[i][0] for i, _ in batch],
+                    prediction_times=[rows[i][1] for i, _ in batch], sample_indices=[j for _, j in batch],
+                    batch=summaries, shard=f"{len(shards):05d}")
+                shards.append(len(batch))
+
+            scope = (coverage, _scope.token_map(coverage, ids), write_summaries)
+            log.info("SCOPE: summarizing %d events (%s), horizons %s h", len(coverage.events),
+                     ", ".join(coverage.event_names), list(coverage.horizons_hours))
         weights = request.pretrained.directory / "model"
-        if config.generation_backend == "sglang":
+        if config.generation_backend == "sglang":  # never with SCOPE: CuriosityConfig rejects scope + sglang
             from . import _sglang
 
             engine = _sglang.open_engine(weights, config, request.execution.seed)
@@ -362,7 +403,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         else:
             model = _model.load_model(weights, config)
             generated = _model.generate_many(model, [prompt for _, _, prompt in rows], seeds, config, token_seconds,
-                                             stop_ids, progress)
+                                             stop_ids, progress, scope)
             backend = {"name": "hf"}
             sampler = ("inverse CDF of a uniform hashed from (key seed, future index, step); independent of "
                        "generation_batch_size")
@@ -372,7 +413,6 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                 decoded, clock, invalid = vocabulary.decode(tokens, prediction_time, draws.random(len(tokens)))
                 events.extend((subject_id, prediction_time, sample, *event) for event in decoded)
                 samples.append((subject_id, prediction_time, sample, reason, clock, len(tokens), invalid, len(prompt)))
-        output = request.output.directory
         pl.DataFrame(events, orient="row", schema={
             "subject_id": pl.Int64, "prediction_time": pl.Datetime("us"), "sample": pl.Int32,
             "time": pl.Datetime("us"), "code": pl.String, "numeric_value": pl.Float64, "text_value": pl.String,
@@ -396,6 +436,12 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                           "strictly after prediction_time",
             "stop_reasons": {"death": "EOS generated (it follows only a death)", "end_of_record": "BOS generated",
                              "horizon": "generated time passed the horizon", "token_budget": "attempts exhausted"},
+            "scope": None if coverage is None else {
+                "coverage_digest": coverage.digest(),
+                "source": "scope_coverage_file" if config.scope_coverage_file is not None else "task",
+                "step_probabilities": "softmax(logits / temperature) the token is drawn from",
+                "covered_hours": "infinite after a death, otherwise the future's generated time",
+            },
         }, indent=1))
         return PayloadMetadata("curiosity-trajectories", 2)
 
@@ -438,10 +484,14 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                 chunk_samples.join(labels, left_on=["pseudo_id", "prediction_time"], right_on=["subject_id", "prediction_time"], how="left")
                 .join(bounds, left_on=["pseudo_id", "prediction_time"], right_on=["subject_id", "prediction_time"], how="left")
             )
-        per_key = _aggregate(pl.concat(outcomes), config.fallback_probability)
+        outcomes = pl.concat(outcomes)
+        per_key = _aggregate(outcomes, config.fallback_probability)
         log.info("predictions: %d prediction times, %d without any resolved future (fallback %.2f)", per_key.height,
                  per_key.filter(pl.col("resolved") == 0).height, config.fallback_probability)
         output = request.output.directory
+        scope_ledger = None
+        if config.zero_shot_estimator == "scope":
+            per_key, scope_ledger = self._scope_estimate(request, task, keys, outcomes, per_key)
         # meds-evaluation (MEDS-DEV) needs a decision as well as the probability: positive at 0.5 or more.
         per_key.select(
             *PREDICTION_KEYS,
@@ -451,8 +501,45 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         unresolved = per_key.filter(pl.col("resolved") == 0).select(*PREDICTION_KEYS, "samples", "resolved")
         unresolved.write_ipc(output / "unresolved_keys.arrow")
         resolved_fraction = float(per_key["resolved"].sum() / max(int(per_key["samples"].sum()), 1))
-        self._ledger(trajectories, unresolved.height, per_key.height, resolved_fraction).write(output)
+        ledger = self._ledger(trajectories, unresolved.height, per_key.height, resolved_fraction)
+        if scope_ledger is not None:
+            ledger = RelaxationLedger(query_language=scope_ledger.query_language,
+                                      decoded_quantity=scope_ledger.decoded_quantity, exact=False,
+                                      steps=(*scope_ledger.steps, *ledger.steps[1:]))
+        ledger.write(output)
         return PayloadMetadata("curiosity-predictions", 2)
+
+    def _scope_estimate(self, request, task, keys: pl.DataFrame, outcomes: pl.DataFrame, per_key: pl.DataFrame):
+        """SCOPE probabilities for the keys with a resolved future; the others keep the fallback, as with MC.
+
+        The futures ACES does not realize (a criterion fails, or the label window never closes) are rejected,
+        so SCOPE estimates the same P(label | the future stays in the task population) as the Monte Carlo
+        estimate, which ``mc_probability`` keeps in ``scope_estimates.arrow`` for comparison.
+        """
+        from meds_algorithm.estimators import ScopeSummaries
+
+        trajectories = request.trajectories.directory
+        vocabulary = _Vocabulary.load(request.data.directory / "vocabulary.json")
+        predicates = _scope.merged_predicates(request.task.criteria_file, request.task.predicates_file)
+        window = _scope.task_window(task, predicates, sorted(vocabulary.codes()))
+        resolved = per_key.filter(pl.col("resolved") > 0).select(PREDICTION_KEYS)
+        summaries = ScopeSummaries.open(trajectories, index=resolved)
+        query = _scope.query_for_task(summaries.coverage, window)
+        accepted = outcomes.select(*PREDICTION_KEYS, pl.col("sample").alias("sample_index"),
+                                   pl.col("boolean_value").is_not_null().alias("accepted"))
+        accepted = accepted.join(resolved, on=PREDICTION_KEYS, how="semi")
+        estimate = summaries.estimate(query, accepted_samples=accepted, unresolved="exclude")
+        scope = estimate.predictions.select(*PREDICTION_KEYS, pl.col("predicted_boolean_probability").alias("scope"),
+                                            "scope_variance", "mc_mean", pl.col("n_samples").alias("scope_samples"))
+        per_key = per_key.join(scope, on=PREDICTION_KEYS, how="left")
+        per_key.select(*PREDICTION_KEYS, pl.col("predicted_boolean_probability").alias("mc_probability"),
+                       pl.col("scope").alias("scope_probability"), "scope_variance", "scope_samples", "resolved"
+                       ).write_ipc(request.output.directory / "scope_estimates.arrow")  # not .parquet: read as predictions
+        (request.output.directory / "scope_query.json").write_text(json.dumps(estimate.provenance(), indent=1))
+        per_key = per_key.with_columns(
+            pl.coalesce("scope", "predicted_boolean_probability").alias("predicted_boolean_probability"))
+        ledger = estimate.ledger(task_steps=window.steps)
+        return per_key, ledger
 
     def _ledger(self, trajectories: Path, unresolved: int, total: int, resolved_fraction: float) -> RelaxationLedger:
         generation = _payload(trajectories)
