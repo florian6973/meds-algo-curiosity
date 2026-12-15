@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ from meds_algorithm.requests import (
     PreprocessDataRequest,
     PretrainRequest,
 )
+from meds_algorithm.tasks.spec import TaskSpec
 
 from . import _model
 from ._tokenizer import BOS, EOS, PAD, _token_seconds, _Vocabulary, load_hierarchy
@@ -99,6 +101,43 @@ def _check_generable(task, vocabulary: _Vocabulary) -> None:
         )
 
 
+def check_task_generable(data_dir: Path, task: TaskSpec) -> None:
+    """The task check of ``predict_zero_shot_materialized``, on the prepared data's fitted vocabulary: raise the
+    ``_check_generable`` error when a predicate the task needs after the prediction time matches no generable event.
+
+    ``predict_zero_shot_materialized`` runs it in ``validate_inputs``; ``infer_trajectories`` runs the same check
+    before any generation when given the task files (``_early_task_check``), so both steps give the same verdict."""
+    _check_generable(_load_task(task), _Vocabulary.load(Path(data_dir) / "vocabulary.json"))
+
+
+# Optional infer_trajectories arguments, not part of its request (trajectories are task-independent): when given,
+# the task is checked before the model is loaded, so a task the vocabulary cannot express fails in seconds instead
+# of after generation.
+EARLY_TASK_ARGUMENTS = ("external_task_criteria_file", "external_predicates_file")
+
+
+def _early_task_check(step: str, arguments: dict) -> dict:
+    """Without the optional task files: run ``check_task_generable`` first when ``infer_trajectories`` gets them."""
+    if step != "infer_trajectories" or not any(key in arguments for key in EARLY_TASK_ARGUMENTS):
+        return arguments
+    arguments = dict(arguments)
+    criteria, predicates = (arguments.pop(key, None) for key in EARLY_TASK_ARGUMENTS)
+    if not criteria:
+        raise ValueError("external_predicates_file needs external_task_criteria_file")
+    if not arguments.get("input_data_dir"):
+        raise ValueError("requires input_data_dir=<path>")
+    check_task_generable(Path(arguments["input_data_dir"]), TaskSpec(criteria_file=criteria, predicates_file=predicates or None))
+    log.info("task check: the fitted vocabulary can generate every predicate the task needs after the prediction time")
+    return arguments
+
+
+class CuriosityRepository(AlgorithmRepository):
+    """``AlgorithmRepository`` whose ``infer_trajectories`` also accepts the task files for an early task check."""
+
+    def run(self, step: str, arguments: dict, *, profile=None):
+        return super().run(step, _early_task_check(step, arguments), profile=profile)
+
+
 def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:
     """Per key: positives / resolved futures (paper Eq. 2, extended to futures outside the task population).
 
@@ -120,6 +159,46 @@ def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:
         )
         .sort(PREDICTION_KEYS)
     )
+
+
+def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _model.Sequences:
+    """Every training sequence of a prepared split, in shard then subject order, as one flat int32 token array."""
+    tokens, lengths = [], []
+    for shard in sorted((data / "events" / split).rglob("*.parquet")):
+        subjects = pl.read_parquet(data / "subjects" / split / shard.relative_to(data / "events" / split))
+        column = vocabulary.sequences(pl.read_parquet(shard), subjects)["tokens"]
+        flat = column.explode(empty_as_null=False)  # a null sequence or token stays a null
+        if flat.null_count():
+            raise ValueError(f"A sequence of {shard} has a missing token")
+        lengths.append(column.list.len().to_numpy().astype(np.int64))
+        tokens.append(flat.to_numpy().astype(np.int32, copy=False))
+    return _model.Sequences.from_parts(tokens, lengths)
+
+
+CHECKPOINT_DIR_NAME = ".curiosity-checkpoints"
+
+
+def _default_checkpoint_dir(data: Path) -> Path | None:
+    """Where ``pretrain`` keeps its checkpoints when ``checkpoint_dir`` is None: ``<input_data_dir>/.curiosity-checkpoints``.
+
+    Not under ``output_pretrained_algorithm_dir``: the runner writes the step into a fresh staging directory next to
+    it (``.<name>.staging-<random>``), deletes that directory when the step fails, and on ``do_overwrite`` replaces
+    the output directory wholesale, so nothing there survives a killed or rerun step. The prepared-data directory
+    is the step's input: a rerun reads the same one, and the runner never deletes or replaces it. Its payload files
+    (``vocabulary.json``, ``payload.json``, ``events/``, ``subjects/``) are untouched, and its manifest records only
+    their provenance, so a hidden subdirectory changes neither. None (no checkpoints, with a warning) when the
+    directory is not writable, e.g. a read-only mount."""
+    directory = Path(data) / CHECKPOINT_DIR_NAME
+    try:
+        directory.mkdir(exist_ok=True)
+    except OSError as error:
+        log.warning("pretrain: no checkpoints (cannot create %s: %s); set checkpoint_dir to resume a killed run",
+                    directory, error)
+        return None
+    if not os.access(directory, os.W_OK):
+        log.warning("pretrain: no checkpoints (%s is not writable); set checkpoint_dir to resume a killed run", directory)
+        return None
+    return directory
 
 
 class Curiosity(ZeroShotMaterializedAlgorithm):
@@ -145,8 +224,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
             covered = requested.join(counts, on=PREDICTION_KEYS, how="left")
             if covered["len"].null_count() or (covered["len"] != trajectories["n_samples"]).any():
                 raise ValueError("The trajectories do not cover every requested key with all samples")
-            vocabulary = _Vocabulary.load(request.data.directory / "vocabulary.json")
-            _check_generable(_load_task(request.task), vocabulary)
+            check_task_generable(request.data.directory, request.task)
 
     # ---- preprocess_data -----------------------------------------------------------------------------------
     def preprocess_data(self, request: PreprocessDataRequest) -> PayloadMetadata:
@@ -161,7 +239,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         train = pl.scan_parquet(_shards(request.meds_dir, "train"))
         has_race = config.race_column is not None and config.race_column in train.collect_schema()
         hierarchy = load_hierarchy(config.hierarchy_file) if config.hierarchy_file is not None else ()
-        vocabulary = _Vocabulary.fit(train, config, self._race(train) if has_race else None, hierarchy)
+        vocabulary = _Vocabulary.fit(train, config, self._race(self._race_rows(train)) if has_race else None, hierarchy)
         vocabulary.save(output / "vocabulary.json")
         counts = {}
         for split in splits:
@@ -186,6 +264,13 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         }, indent=1))
         return PayloadMetadata("curiosity-events", 2)
 
+    def _race_rows(self, frame: pl.LazyFrame) -> pl.LazyFrame:
+        """The rows recording a race (``subject_id, time`` and the race column), streamed out of a whole split so
+        :meth:`_race` then works on these few rows only."""
+        column = self.config.race_column
+        rows = frame.filter(pl.col(column).is_not_null()).select("subject_id", "time", column)
+        return rows.collect(engine="streaming").lazy()
+
     def _race(self, frame: pl.LazyFrame) -> pl.LazyFrame:
         """First recorded race per subject and its time (null for a static row); prompts use it only once visible."""
         column = self.config.race_column
@@ -199,20 +284,21 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         """Next-token pretraining on packed training sequences; tuning sequences only for early stopping."""
         data = request.data.directory
         vocabulary = _Vocabulary.load(data / "vocabulary.json")
-        ids = vocabulary.ids
-
-        def sequences(split: str) -> list[np.ndarray]:
-            out = []
-            for shard in sorted((data / "events" / split).rglob("*.parquet")):
-                subjects = pl.read_parquet(data / "subjects" / split / shard.relative_to(data / "events" / split))
-                rows = vocabulary.sequences(pl.read_parquet(shard), subjects)["tokens"].to_list()
-                out += [np.asarray(row, dtype=np.int64) for row in rows]
-            return out
-
+        train, tuning = (_training_sequences(vocabulary, data, split) for split in ("train", "tuning"))
+        checkpoints = self.config.checkpoint_dir or _default_checkpoint_dir(data)
         model, summary = _model.pretrain(
-            sequences("train"), sequences("tuning"), self.config, len(vocabulary.tokens), ids[PAD], request.execution.seed,
+            train, tuning, self.config, len(vocabulary.tokens), vocabulary.ids[PAD], request.execution.seed,
+            checkpoints,
         )
         model.save_pretrained(request.output.directory / "model")
+        if self.config.checkpoint_dir is None and summary["stage1_checkpoint"] is not None:
+            # The default location is scratch space for a retry: free it once the model is saved.
+            Path(summary["stage1_checkpoint"]["path"]).unlink(missing_ok=True)
+            summary["stage1_checkpoint"]["removed"] = True
+            try:
+                checkpoints.rmdir()
+            except OSError:  # another run's checkpoints are still there
+                pass
         (request.output.directory / "payload.json").write_text(json.dumps({
             "vocabulary": _payload(data)["vocabulary"], "training": summary,
         }, indent=1))
@@ -404,4 +490,4 @@ STUB_PROFILES: set[str] = set()
 
 
 def create_repository():
-    return AlgorithmRepository(IMPLEMENTATIONS, repo=Path(__file__).resolve().parents[2])
+    return CuriosityRepository(IMPLEMENTATIONS, repo=Path(__file__).resolve().parents[2])

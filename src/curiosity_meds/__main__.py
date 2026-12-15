@@ -1,10 +1,13 @@
 """Small backend-neutral command dispatcher."""
 
 import argparse
+import contextlib
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 from .curiosity_meds import create_repository
@@ -32,6 +35,26 @@ def _configure_logging() -> None:
         stream=sys.stderr,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+
+@contextlib.contextmanager
+def _exit_on_termination():
+    """Turn SIGTERM (SLURM's signal at the time limit, before SIGKILL) into ``SystemExit`` so cleanup code runs: the
+    runner removes its staging directory and releases the output's ``.<name>.lock``. Python's default would end the
+    process at once and leave the lock, and a retry would then stop at "Artifact is locked". ``pretrain`` resumes
+    from its last saved epoch (``_default_checkpoint_dir``). The previous handler is restored afterwards."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def main() -> None:
@@ -73,7 +96,8 @@ def main() -> None:
                 parser.error(f"Empty or duplicate argument {key!r}")
             arguments[key] = _value(value)
         _configure_logging()
-        repository.run(args.command, arguments, profile=profile)
+        with _exit_on_termination():
+            repository.run(args.command, arguments, profile=profile)
     except (ValueError, TypeError, FileNotFoundError) as error:
         parser.error(str(error))
 

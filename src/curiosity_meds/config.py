@@ -76,9 +76,12 @@ class CuriosityConfig(NNConfig):
     final_lr_ratio: float = 0.1
     gradient_clip: float = 1.0
     device: str = "auto"
-    # Optional directory for the stage-1 checkpoint (model, optimizer, history), so a failure in stage 2 or after
-    # it does not repeat stage 1. A later run reuses it when the training and tuning tokens, the seed and every
-    # stage-1 setting match (batch_size excluded: gradient accumulation keeps the same optimizer steps). None: off.
+    # Directory for pretraining checkpoints, so a killed run (e.g. at a SLURM time limit) resumes: stage 1 saves its
+    # whole state after every epoch and, once finished, its kept model; stage 2 saves its state after every pass.
+    # A later run continues (or skips a finished stage 1) when the training and tuning tokens, the seed and every
+    # stage-1 setting match (batch_size excluded: gradient accumulation keeps the same optimizer steps), with the
+    # same result as an uninterrupted run. Kept after a successful run. None: <input_data_dir>/.curiosity-checkpoints,
+    # removed once the model is saved (curiosity_meds._default_checkpoint_dir explains the location).
     checkpoint_dir: Path | None = None
 
     # Generation: 100 futures (chosen by Florent; the paper uses 20-80 per task, 60 for 365-day mortality, Sec. 4.1),
