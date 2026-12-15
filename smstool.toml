@@ -1,0 +1,55 @@
+# smstool project configuration (https://github.com/florian6973/smstool): Curiosity scaling studies on the cluster.
+# Data is prepared once (shared artifact); each scale-ladder run is one FLOP-budget pretrain. Planning runs locally
+# from the fetched curves: see "Scaling studies on the cluster (smstool)" in README.md and scripts/ladder.py.
+
+[cluster]
+host = "c2b2"
+python = "python3"
+runs_root = "/groups/mm6677_gp/$USER/sms-space/runs"
+artifacts_root = "/groups/mm6677_gp/$USER/sms-space/artifacts"
+max_export_mb = 200
+log_tail_lines = 40
+
+[local]
+results_root = "results"
+ledger_dir = "ledger"
+auto_commit = true
+auto_push = false
+
+[defaults]
+setup = []
+
+[defaults.sbatch]
+time = "01:00:00"
+mem = "16G"
+cpus-per-task = 4
+
+[cleanup]
+auto = false
+failed_after_days = 7
+fetched_after_days = 30
+unused_artifacts_after_days = 60
+keep_artifact_versions = 2
+budget = ""
+warn_pct = 80
+
+# ---- pipelines -------------------------------------------------------------
+# Both run scripts/cluster/step.sh, which builds/reuses the locked uv environment (scripts/cluster/env.sh).
+
+[pipelines.curiosity_data]
+description = "Curiosity preprocess_data (vocabulary fit on train) -- shared artifact. -p meds_dir=<MEDS root> [config=]"
+command = "bash scripts/cluster/step.sh preprocess_data"
+artifact = "curiosity_data"
+code_paths = ["src", "pyproject.toml", "uv.lock", "scripts/cluster"]
+sbatch = { time = "06:00:00", mem = "96G", cpus-per-task = 16 }
+# vocabulary.json lets the local planner count FLOPs (CuriosityConfig.with_data).
+export = ["data/manifest.yaml", "data/vocabulary.json"]
+
+[pipelines.ladder_run]
+description = "One scale-ladder run: FLOP-budget pretrain (-p hidden= layers= lr= budget= [schedule= seed=])"
+command = "bash scripts/cluster/step.sh ladder_run"
+inputs = ["curiosity_data"]
+# scripts/ladder.py submit sets time per run from its budget.
+sbatch = { partition = "gpu", gres = "gpu:1", time = "04:00:00", mem = "64G", cpus-per-task = 8 }
+# scaling/run.json is the tuning-loss curve scale-ladder reads; config.yaml is the exact run configuration.
+export = ["scaling/run.json", "config.yaml", "pretrained/manifest.yaml"]

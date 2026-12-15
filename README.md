@@ -136,6 +136,33 @@ What Curiosity counts and does:
   isoFLOP point; an anytime schedule (`inv_sqrt` with weight averaging) would let one run serve every budget it
   passes. Budget runs do not checkpoint: keep each within one job's time limit.
 
+### Scaling studies on the cluster (smstool)
+
+[smstool](https://github.com/florian6973/smstool) runs the ladder on the cluster from this repository
+(`smstool.toml`, `scripts/cluster/`); planning stays local and reads only the runs' fetched exports. Install
+smstool and scale-ladder locally (`uv pip install -e /path/to/scale-ladder`), check `smstool doctor`, then:
+
+```bash
+# 1. Prepare the data once (shared artifact). meds_dir defaults to NWICU on the cluster.
+smstool submit curiosity_data --name curiosity-data -m "ladder data" -p meds_dir=/path/to/MEDS
+smstool status; smstool fetch <run>        # brings data/vocabulary.json, which the planner's FLOP counts need
+
+# 2. Each round: plan, submit the suggested runs, wait, fetch, plan again.
+python scripts/ladder.py plan              # results/ladder/report.html and suggestions.csv
+python scripts/ladder.py submit            # prints one `smstool submit ladder_run ...` per suggested run
+python scripts/ladder.py submit --yes      # submits them (each waits for curiosity_data if still running)
+smstool status; smstool fetch <run> ...    # each run's export/scaling/run.json
+```
+
+- `ladder_run` takes `-p hidden= layers= lr= budget=` (and `schedule=`, `seed=`, `base=`): it writes the run's
+  configuration from `configs/scaling/base.yaml` exactly as scale-ladder's `write_config` would
+  (`scripts/cluster/ladder_config.py`, exported as `config.yaml`) and pretrains on the `curiosity_data` artifact.
+- `configs/scaling/study.yaml` is the study; `plan` fills in the newest fetched `curiosity_data` export as
+  `prepared_data` and the fetched `sl-*` runs as `runs`, and writes the resolved study to `results/ladder/`.
+- `submit` sets each job's time limit from its budget at `--flops-per-second` (default 1e13, twice the estimate plus
+  30 minutes). Budget runs do not checkpoint, so a run that times out must be resubmitted with more time
+  (`smstool resubmit <run> -s time=...`).
+
 ## SGLang backend
 
 `infer_trajectories` generates with this package's own PyTorch loop (`generation_backend: hf`, the default). It can

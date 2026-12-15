@@ -1,0 +1,21 @@
+# scale-ladder study for Curiosity runs submitted with smstool (scripts/ladder.py; README "Scaling studies on the
+# cluster"). Relative paths are relative to this file. scripts/ladder.py fills in prepared_data (the fetched
+# curiosity_data export) and runs (the fetched ladder_run exports) before planning.
+title: Curiosity scaling ladder (smstool)
+family:
+  name: meds_algorithm
+  config: "curiosity_meds.config:CuriosityConfig"
+  base_config: base.yaml
+  prepared_data: auto                       # newest fetched results/*/export/data with vocabulary.json
+runs: [auto]                                # fetched results/*-sl-*/ (ladder_run exports)
+out: ../../results/ladder
+target_budget: 1.4e22
+dev_budget: null
+context: 8192                              # base.yaml's context_length
+run_budgets: [1.0e15, 1.0e16, 1.0e17]
+reference: plain
+dominated_below: 0.8
+options:
+  plain: {schedule: cosine}                 # Curiosity's SCHEDULES
+shape: {aspect: 64, max_layers: 48}
+prior: {n_star_at: [1.0e15, 4.3e4], exponent: 0.70, lr_at_ref: 6.0e-4, lr_ref_params: 6.2e7, lr_exponent: 0.25}

@@ -10,3 +10,6 @@ runs/**/checkpoints/
 
 # Arguments and scheduler outputs are local run products.
 runs/**/command-args/
+
+# smstool: fetched exports (local only)
+results/

@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Scaling studies on the cluster with smstool: `smstool.toml` defines `curiosity_data` (prepared data, a shared
+  artifact) and `ladder_run` (one FLOP-budget pretrain from shape, learning rate and budget parameters), and
+  `scripts/ladder.py` plans locally with scale-ladder from the fetched runs and submits its suggestions.
+
 ## 0.1.8 (2026-12-15)
 
 - Scaling studies: `CuriosityConfig` implements meds-algorithm's `ScalableNNConfig`. `n_params()` is the Qwen2
