@@ -93,7 +93,11 @@ tokens). The futures are unchanged: SCOPE is computed from the distribution each
 - **Coverage, before generation.** `infer_trajectories` keeps, per future, one running sum per declared event and boundary
   (`trajectories/scope_summaries/`). The events come from `scope_coverage_file` (YAML: `events: {name: [codes]}`, where a
   code `regex:<pattern>` matches the vocabulary's codes; `horizons_hours`; `window_end_events`), or are derived from the
-  task given by `scope_task_criteria_file` and `scope_predicates_file` (MEDS-DEV passes them). Generation reads no label.
+  task: `scope_task_criteria_file` and `scope_predicates_file` if set, otherwise the `external_task_criteria_file` and
+  `external_predicates_file` passed to `infer_trajectories` for its early task check (MEDS-DEV's `model.yaml` passes
+  them). Generation reads no label.
+- **HF backend only.** The summaries are accumulated inside this package's decoding loop, so `zero_shot_estimator: scope`
+  needs `generation_backend: hf`; with `sglang` the configuration is rejected when loaded.
 - **Task windows.** The label window must start a fixed time after the prediction time and end a fixed time later or at
   the next occurrence of a predicate: MEDS-DEV's mortality, length-of-stay, ICU-transfer and readmission shapes. The task's
   other criteria are checked by ACES on each future, as for Monte Carlo, and the futures that fail them are rejected
@@ -108,7 +112,8 @@ tokens). The futures are unchanged: SCOPE is computed from the distribution each
   variance per key; `scope_query.json` the query and coverage digest; `relaxations.yaml` the SCOPE ledger. Keys with no
   resolved future keep `fallback_probability`, as with Monte Carlo.
 - **Reusing a pretrained model.** Generation and estimator settings (`n_samples`, `max_new_tokens`, `horizon_days`,
-  `temperature`, the SCOPE settings, ...) may differ from pretraining's: `validate_inputs` compares only the fitted ones.
+  `temperature`, the generation backend, the SCOPE settings, ...) may differ from pretraining's: `validate_inputs`
+  compares only the fitted ones.
 
 ## Implementing the algorithm
 
@@ -140,6 +145,54 @@ return `PayloadMetadata`. `create_repository().run(...)` constructs a fresh algo
 core's runner. It owns measurements, prediction validation, optional post-score truth attachment,
 metadata and publication. Never publish from inside algorithm methods or write the reserved metadata files.
 Reopen fitted artifacts on each step. Test config/request round trips and execution in a fresh process.
+
+## SGLang backend
+
+`infer_trajectories` generates with this package's own PyTorch loop (`generation_backend: hf`, the default). It can
+instead run the same procedure (up to `max_attempts` attempts of `max_new_tokens`, left-truncated re-prompts, death and
+end-of-record stop tokens, horizon) on [SGLang](https://github.com/sgl-project/sglang)'s offline engine
+(`generation_backend: sglang`, CUDA only): continuous batching, a paged attention cache shared by the futures of a
+prompt (its prefix cache), and CUDA graphs. SGLang is not a dependency of this package, as for
+[meds-eic-ar](https://github.com/florian6973/meds-model-meds-eic-ar-zs): its pins (`torch==2.9.1`,
+`transformers==4.57.1`) are inside this package's ranges but would be forced on every environment by the lock.
+Install it into the generation environment and keep `uv` from re-syncing it away:
+
+```bash
+uv pip install "sglang==0.5.9"
+uv run --no-sync curiosity-meds infer_trajectories --profile zero_shot_materialized config_file=sglang.yaml ...
+```
+
+On CUDA 13 hosts (e.g. DGX Spark/GB10) SGLang may also need the matching kernel wheel, as for meds-eic-ar:
+`uv pip install --index-url https://docs.sglang.ai/whl/cu130/ "sgl-kernel==0.3.21+cu130"`.
+
+Core checks that every step of a run uses the configuration the model was fitted with, so set the backend in the
+configuration of the whole run (`algorithm:` in `configs/runs/run.yaml`, or the `config_file` of every step):
+
+```yaml
+generation_backend: sglang
+sglang_deterministic: true         # default: seeded futures, independent of batching (slower kernels)
+sglang_mem_fraction_static: 0.3    # optional: GPU memory share for weights + KV cache
+sglang_attention_backend: triton   # optional: attention kernel
+```
+
+What differs from `hf`:
+
+- Draws. Futures come from SGLang's sampler, so they follow the same distribution but are not the same futures
+  as with `hf` for a given seed. With `sglang_deterministic` (SGLang's deterministic inference), each attempt of each
+  future has its own `sampling_seed` (a hash of the key seed, future index and attempt) and results do not depend on
+  batching or `generation_batch_size`; without it, they depend on scheduling.
+- Horizon. SGLang has no time-based stop, so each attempt runs to its token budget (or a stop token) and the future
+  is cut after the token whose time passes the horizon. Results are the same as stopping there; the tokens after
+  the cut are wasted work, at most `max_new_tokens` per future.
+- `generation_batch_size` is the number of futures per engine call (default 8,192); SGLang batches inside a call.
+- Memory: SGLang reserves `sglang_mem_fraction_static` of the GPU up front. On machines whose CPU and GPU share memory
+  (DGX Spark: 128 GB), set it to 0.2-0.4 or the host runs out of memory.
+- Attention kernel: deterministic inference uses `fa3` (Hopper and older) or `flashinfer` (Blackwell) unless set;
+  with `flashinfer` SGLang turns its prefix cache off, so on Blackwell set `sglang_attention_backend: triton` to
+  keep the prompt computed once per prediction time.
+
+On SLURM, install SGLang in the jobs' environment and set `ALGORITHM_CONFIG_FILE` to that configuration (it is
+passed to every stage). The trajectories payload (`payload.json`) records the backend, SGLang's version and these settings.
 
 ## Verification
 

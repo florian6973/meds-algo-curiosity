@@ -116,6 +116,29 @@ def test_coverage_file_expands_regexes_over_the_vocabulary(tmp_path):
         CuriosityConfig(zero_shot_estimator="scope", hierarchy_file=spec)
 
 
+def test_scope_with_the_sglang_backend_fails_fast():
+    """SCOPE is accumulated in the HF decoding loop only: scope + sglang is rejected when the configuration is built,
+    not silently generated without summaries."""
+    with pytest.raises(ValueError, match="zero_shot_estimator=scope needs generation_backend=hf"):
+        dataclasses.replace(TEST_CONFIG, device="cuda", zero_shot_estimator="scope", generation_backend="sglang")
+    dataclasses.replace(TEST_CONFIG, device="cuda", generation_backend="sglang")  # MC on SGLang stays allowed
+
+
+def test_infer_trajectories_task_files_declare_the_coverage(tmp_path):
+    """The task files of infer_trajectories' early check are SCOPE's coverage source, unless the configuration
+    declares one; they leave a Monte Carlo configuration unchanged."""
+    criteria, predicates = tmp_path / "task.yaml", tmp_path / "predicates.yaml"
+    scope = dataclasses.replace(TEST_CONFIG, zero_shot_estimator="scope")
+    filled = _scope.with_task_files(scope, str(criteria), str(predicates))
+    assert (filled.scope_task_criteria_file, filled.scope_predicates_file) == (criteria, predicates)
+    assert _scope.with_task_files(scope, str(criteria)).scope_predicates_file is None
+    assert _scope.with_task_files(TEST_CONFIG, str(criteria), str(predicates)) is TEST_CONFIG
+    explicit = dataclasses.replace(scope, scope_task_criteria_file=TASK_FILE)
+    assert _scope.with_task_files(explicit, str(criteria), str(predicates)) is explicit
+    declared = dataclasses.replace(scope, scope_coverage_file=tmp_path / "coverage.yaml")
+    assert _scope.with_task_files(declared, str(criteria), str(predicates)) is declared
+
+
 def test_generation_summaries_equal_the_reference_from_recomputed_logits():
     """Every future's summary equals ``summarize_trajectory`` on probabilities recomputed by a fresh forward pass
     over prompt + future, so the accumulator sees exactly the distribution each token was drawn from."""
@@ -160,15 +183,16 @@ def test_generation_summaries_equal_the_reference_from_recomputed_logits():
 
 def test_scope_predictions_on_an_mc_pretrained_model(signal_run, tmp_path):
     """SCOPE on the shared signal run's pretrained model (fitted with the MC defaults): only inference settings
-    differ, so the fitted model is accepted. SCOPE and MC estimate the same probability from the same futures."""
-    config = dataclasses.replace(TEST_CONFIG, n_samples=32, zero_shot_estimator="scope",
-                                 scope_task_criteria_file=TASK_FILE, scope_predicates_file=PREDICATES_FILE)
+    differ, so the fitted model is accepted. SCOPE and MC estimate the same probability from the same futures. The
+    coverage comes from the task files given to infer_trajectories, as MEDS-DEV's model.yaml passes them."""
+    config = dataclasses.replace(TEST_CONFIG, n_samples=32, zero_shot_estimator="scope")
     artifacts, inputs = signal_run.artifacts, signal_run.inputs
     common = {"seed": 0, "config_file": str(config.save(tmp_path / "config.json"))}
     repository = create_repository()
     repository.run("infer_trajectories", {
         "input_data_dir": str(artifacts["preprocess_data"]), "input_pretrained_algorithm_dir": str(artifacts["pretrain"]),
         "external_index_dir": str(inputs["external_index_dir"]), "splits": ["held_out"],
+        "external_task_criteria_file": str(TASK_FILE), "external_predicates_file": str(PREDICATES_FILE),
         "output_trajectories_dir": str(tmp_path / "trajectories"), **common,
     }, profile="zero_shot_materialized")
     assert json.loads((tmp_path / "trajectories" / "payload.json").read_text())["scope"]["source"] == "task"

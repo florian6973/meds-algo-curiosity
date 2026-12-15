@@ -8,6 +8,7 @@ time tokens. Its events are sets of single tokens, so this module works on whole
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -26,7 +27,8 @@ _HOUR = timedelta(hours=1)
 INFERENCE_ONLY = frozenset({
     "n_samples", "generation_batch_size", "temperature", "max_new_tokens", "max_attempts", "horizon_days",
     "fallback_probability", "zero_shot_estimator", "scope_coverage_file", "scope_task_criteria_file",
-    "scope_predicates_file", "device",
+    "scope_predicates_file", "device", "generation_backend", "sglang_deterministic", "sglang_mem_fraction_static",
+    "sglang_attention_backend",
 })
 
 
@@ -200,13 +202,26 @@ def load_coverage(config: CuriosityConfig, vocabulary_codes):
             window_end_events=tuple(spec.get("window_end_events") or ()),
         )
     if config.scope_task_criteria_file is None:
-        raise ValueError("zero_shot_estimator=scope needs scope_coverage_file, or scope_task_criteria_file (and "
-                         "scope_predicates_file) to declare the coverage before generation")
+        raise ValueError("zero_shot_estimator=scope needs its coverage before generation: pass the task to "
+                         "infer_trajectories (external_task_criteria_file, external_predicates_file), or set "
+                         "scope_coverage_file or scope_task_criteria_file (and scope_predicates_file)")
     from aces.config import TaskExtractorConfig
 
     task = TaskExtractorConfig.load(config.scope_task_criteria_file, config.scope_predicates_file)
     predicates = merged_predicates(config.scope_task_criteria_file, config.scope_predicates_file)
     return coverage_for_task(task_window(task, predicates, sorted(codes)))
+
+
+def with_task_files(config: CuriosityConfig, criteria_file, predicates_file=None) -> CuriosityConfig:
+    """``config`` with SCOPE's coverage taken from the task given to ``infer_trajectories``
+    (``external_task_criteria_file`` / ``external_predicates_file``, the files of the early task check), when
+    ``zero_shot_estimator=scope`` and the configuration declares no coverage itself (``scope_coverage_file`` or
+    ``scope_task_criteria_file``, which win). Otherwise ``config`` unchanged."""
+    if (config.zero_shot_estimator != "scope" or config.scope_coverage_file is not None
+            or config.scope_task_criteria_file is not None):
+        return config
+    return dataclasses.replace(config, scope_task_criteria_file=Path(criteria_file),
+                               scope_predicates_file=Path(predicates_file) if predicates_file else None)
 
 
 def token_map(coverage, token_ids: dict[str, int]):

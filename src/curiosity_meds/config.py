@@ -76,9 +76,12 @@ class CuriosityConfig(NNConfig):
     final_lr_ratio: float = 0.1
     gradient_clip: float = 1.0
     device: str = "auto"
-    # Optional directory for the stage-1 checkpoint (model, optimizer, history), so a failure in stage 2 or after
-    # it does not repeat stage 1. A later run reuses it when the training and tuning tokens, the seed and every
-    # stage-1 setting match (batch_size excluded: gradient accumulation keeps the same optimizer steps). None: off.
+    # Directory for pretraining checkpoints, so a killed run (e.g. at a SLURM time limit) resumes: stage 1 saves its
+    # whole state after every epoch and, once finished, its kept model; stage 2 saves its state after every pass.
+    # A later run continues (or skips a finished stage 1) when the training and tuning tokens, the seed and every
+    # stage-1 setting match (batch_size excluded: gradient accumulation keeps the same optimizer steps), with the
+    # same result as an uninterrupted run. Kept after a successful run. None: <input_data_dir>/.curiosity-checkpoints,
+    # removed once the model is saved (curiosity_meds._default_checkpoint_dir explains the location).
     checkpoint_dir: Path | None = None
 
     # Generation: 100 futures (chosen by Florent; the paper uses 20-80 per task, 60 for 365-day mortality, Sec. 4.1),
@@ -88,11 +91,23 @@ class CuriosityConfig(NNConfig):
     # fit in about 70% of the available GPU memory (no limit on CPU). An attempt's attention cache takes about
     # (context + max_new_tokens) x layers x 2 x hidden x 2 bytes per future in bf16 (Curiosity-S: 18 KB a token).
     # Draws do not depend on it: each token's random number is a hash of (key seed, future index, step).
+    # With generation_backend=sglang: futures per engine call (None: 8,192); SGLang batches inside a call.
     generation_batch_size: int | None = None
     temperature: float = 1.0
     max_new_tokens: int = 4000
     max_attempts: int = 5
     horizon_days: float = 365.0
+    # Generation engine (routine; speed only, IMPLEMENTATION_REPORT.md): "hf" runs this package's own loop;
+    # "sglang" runs the same procedure (attempts, left-truncated re-prompts, stop tokens, horizon) on SGLang's offline
+    # engine, CUDA only. SGLang is not a dependency of this package: see README "SGLang backend". With "sglang", futures
+    # are generated to the token budget of each attempt and cut at the horizon afterwards, and draws come from
+    # SGLang's sampler (same distribution, other draws than "hf"). sglang_deterministic seeds every future and makes
+    # results independent of batching (SGLang's deterministic inference; slower). The two engine settings are passed
+    # to SGLang when set: the fraction of GPU memory reserved for weights and KV cache, and the attention kernel.
+    generation_backend: str = "hf"
+    sglang_deterministic: bool = True
+    sglang_mem_fraction_static: float | None = None
+    sglang_attention_backend: str | None = None
 
     # Prediction: probability for a key none of whose futures resolves the task (flagged in unresolved_keys.arrow).
     fallback_probability: float = 0.5
@@ -101,8 +116,9 @@ class CuriosityConfig(NNConfig):
     # meds_algorithm.estimators) from the same futures: generation also keeps, per future, running sums of the
     # model's probability of the task's events at every step (README "SCOPE estimator"). SCOPE needs its coverage
     # (events, horizons, window-ending events) before generation: from scope_coverage_file (a ScopeCoverage YAML), or
-    # derived from the task given by scope_task_criteria_file and scope_predicates_file. Generation does not read the
-    # task otherwise, nor any label.
+    # derived from the task given by scope_task_criteria_file and scope_predicates_file, or else from the task files
+    # passed to infer_trajectories (external_task_criteria_file, external_predicates_file). Generation does not read
+    # the task otherwise, nor any label. SCOPE needs generation_backend=hf.
     zero_shot_estimator: str = "mc"
     scope_coverage_file: Path | None = None
     scope_task_criteria_file: Path | None = None
@@ -169,3 +185,15 @@ class CuriosityConfig(NNConfig):
         if self.zero_shot_estimator == "scope" and self.hierarchy_file is not None:
             raise ValueError("zero_shot_estimator=scope needs whole-code tokens: a hierarchy_file splits codes into "
                              "several tokens, which a SCOPE event (a set of single tokens) cannot express")
+        if self.generation_backend not in {"hf", "sglang"}:
+            raise ValueError("generation_backend must be hf or sglang")
+        if self.generation_backend == "sglang":
+            if self.device == "cpu":
+                raise ValueError("generation_backend=sglang needs CUDA: set device to auto or cuda")
+            if self.sglang_mem_fraction_static is not None and not 0 < self.sglang_mem_fraction_static < 1:
+                raise ValueError("sglang_mem_fraction_static must be in (0, 1)")
+        elif (self.sglang_mem_fraction_static, self.sglang_attention_backend) != (None, None) or not self.sglang_deterministic:
+            raise ValueError("sglang_* settings apply to generation_backend=sglang only")
+        if self.zero_shot_estimator == "scope" and self.generation_backend != "hf":
+            raise ValueError("zero_shot_estimator=scope needs generation_backend=hf: SCOPE's per-step summaries are "
+                             "accumulated inside this package's own decoding loop, which the SGLang backend does not run")

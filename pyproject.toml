@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "meds-algorithm-curiosity"
-version = "0.1.5"
+version = "0.1.7"
 description = "Curiosity-0826 generative medical event model: Qwen2 decoder pretrained on tokenized MEDS timelines, zero-shot task prediction by Monte Carlo generation of future timelines."
 readme = "README.md"
 authors = [{name = "Florent Pollet", email = "flo1.raymond@gmail.com"}]
@@ -15,7 +15,8 @@ requires-python = ">=3.12"
 dependencies = [
   "pyyaml>=6",
   # 0.4.0a7: temporal-leakage conformance (0.4.0a6) and SLURM runs from an installed release. The scope extra
-  # (SCOPE estimator, meds-algorithm#27) is unreleased: taken from its branch until a release (see [tool.uv.sources]).
+  # (SCOPE estimator, meds-algorithm#27, merged) is unreleased: taken from meds-algorithm's main until a release
+  # (see [tool.uv.sources]).
   "meds-algorithm[data,scope]>=0.4.0a7",
   # ACES evaluation of the task on real history + futures.
   "aces-relaxations==0.1.0",
@@ -36,9 +37,9 @@ Repository = "https://github.com/florian6973/meds-algo-curiosity"
 [project.scripts]
 curiosity-meds = "curiosity_meds.__main__:main"
 
-# Draft only: replace with the meds-algorithm release that ships the scope extra.
+# Draft only: meds-algorithm main after #27 was merged; replace with the PyPI release that ships the scope extra.
 [tool.uv.sources]
-meds-algorithm = { git = "https://github.com/McDermottHealthAI/meds-algorithm", branch = "scope-materialized-summaries" }
+meds-algorithm = { git = "https://github.com/McDermottHealthAI/meds-algorithm", rev = "6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" }
 
 [tool.hatch.metadata]
 allow-direct-references = true

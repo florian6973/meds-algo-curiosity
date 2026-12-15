@@ -1,14 +1,65 @@
 # Changes
 
-## Unreleased
+## 0.1.8 (unreleased)
 
 - SCOPE estimator (`zero_shot_estimator: scope`, README "SCOPE estimator"): summaries kept on the generation device
   during sampling (meds-algorithm's `TorchScopeAccumulator`), coverage from a YAML file or derived from the task,
   and a task adapter for label windows at a fixed start that end at a fixed horizon or at an event. Requires
-  meds-algorithm's `scope` extra (unreleased: taken from meds-algorithm#27's branch for now).
-- Inference-only settings may now differ from the pretrained model's configuration.
-- `algorithms/zero_shot_materialized/model.yaml` uses MEDS-DEV's `profile`/`steps` format (checked by meds-algorithm
-  0.4.0a8's conformance suite) and passes the task to `infer_trajectories` for SCOPE.
+  meds-algorithm's `scope` extra (unreleased: taken from meds-algorithm's main at 6f6f3c56, where #27 was merged).
+  The task's coverage comes from the same `external_task_criteria_file` / `external_predicates_file` that
+  `infer_trajectories` already accepts for its early task check (0.1.7); `scope_coverage_file` or
+  `scope_task_criteria_file` / `scope_predicates_file` in the configuration take precedence. SCOPE needs the
+  `hf` generation backend: `zero_shot_estimator: scope` with `generation_backend: sglang` is rejected when the
+  configuration is loaded.
+- Inference-only settings (generation, including the backend and the `sglang_*` settings, and the estimator) may
+  now differ from the pretrained model's configuration.
+- `algorithms/zero_shot_materialized/model.yaml` uses MEDS-DEV's `profile`/`steps` format (checked by
+  meds-algorithm's conformance suite).
+
+## 0.1.7 (unreleased)
+
+- `preprocess_data` fits the vocabulary without loading the training split: on MIMIC-IV (881M events) 0.1.6 collected
+  every train event in memory and was killed at 250 GB within two minutes. Per-code counts, the kept result and
+  attribute values, the per-subject start times and the race rows are now aggregated by polars' streaming engine,
+  and the exact value-bucket quantiles are computed a batch of codes at a time (about 100M values per batch; a larger
+  code alone), so peak memory follows the shards read concurrently and the largest batch, not the split. The
+  vocabulary is byte-identical to 0.1.6's (tested against the 0.1.6 fit on a synthetic multi-shard split).
+- `pretrain` keeps each split's sequences as one flat int32 token array with offsets instead of one int64 array per
+  subject, and packs each epoch's windows directly in the shuffled order: about 8 instead of 24 bytes per training
+  token. Same sequences, order, windows, batches and stage-1 checkpoint key as 0.1.6.
+- `infer_trajectories` accepts optional `external_task_criteria_file` / `external_predicates_file` and, when given,
+  first runs `predict_zero_shot_materialized`'s task check (`check_task_generable`: every predicate the task needs after
+  the prediction time must match some event the fitted vocabulary can generate), so a task that would fail it stops
+  in seconds with the same error and a non-zero exit, before the model is loaded or SGLang started (on the cluster such
+  tasks spent 6-21 GPU minutes generating first). Both steps call the same function, so they give the same verdict.
+  The futures do not depend on the task; without the arguments the step runs as before. The MEDS-DEV descriptor
+  (`algorithms/zero_shot_materialized/model.yaml`) passes `{task_criteria_path}` and `{predicates_path}` to it.
+
+- `pretrain` resumes after being killed (a MIMIC-IV run has a 48 h SLURM limit). 0.1.6 saved stage 1 only once
+  finished, and only with `checkpoint_dir` set, so a job killed at epoch 7 of 20 started again at epoch 1. Stage 1
+  now saves its whole state after every epoch (model, optimizer, learning-rate schedule, numpy and torch random
+  states, history, best epoch's weights and loss, early-stopping counter, step, next epoch; atomically: a partial
+  file renamed over the previous one) and a rerun continues after the last saved epoch ("stage 1: resuming from
+  checkpoint ... after epoch k/N") with the same history and weights as an uninterrupted run (bitwise on CPU). A
+  finished stage 1 is skipped as before. Stage 2 (about 1.5 passes at twice the context, hours on MIMIC-IV) saves
+  its state after every pass and deletes it when done. Checkpoints are reused only under the same stage-1 key
+  (training and tuning tokens, seed, vocabulary, stage-1 settings), and stage 2's only with the same stage-2 settings.
+  Without `checkpoint_dir` they go to `<input_data_dir>/.curiosity-checkpoints/`: the runner publishes the output
+  from a staging directory it deletes on failure and replaces the output on `do_overwrite`, whereas a rerun reads
+  the same prepared-data directory; they are removed once the model is saved. An explicit `checkpoint_dir` wins
+  and is kept. The CLI turns SIGTERM (SLURM's signal at the time limit) into an exit that runs cleanup, so the
+  runner releases its `.<output>.lock`; otherwise the retry stopped at "Artifact is locked".
+
+## 0.1.6 (2026-12-13)
+
+- SGLang backend: re-prompts keep `generation_context - max_new_tokens - 1` tokens, since SGLang rejects a request
+  whose prompt + `max_new_tokens` reaches the context length (first GPU run: a 12,384-token prompt + 4,000 at a
+  16,384 context). The "hf" loop keeps one token more.
+- Optional SGLang generation backend: `generation_backend: sglang` runs `infer_trajectories`' procedure (attempts,
+  left-truncated re-prompts, stop tokens, horizon) on SGLang's offline engine; `hf` (this package's loop) stays the
+  default. `sglang_deterministic` (default on) seeds each attempt of each future so results do not depend on batching;
+  `sglang_mem_fraction_static` and `sglang_attention_backend` are passed to SGLang. The horizon is applied after each
+  attempt. SGLang is not a dependency: see README "SGLang backend". The trajectories payload records the backend.
 
 ## 0.1.5 (2026-11-30)
 

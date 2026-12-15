@@ -567,7 +567,7 @@ wheels = [
 [[package]]
 name = "meds-algorithm"
 version = "0.4.0a8"
-source = { git = "https://github.com/McDermottHealthAI/meds-algorithm?branch=scope-materialized-summaries#907efca8b230d7af37d0dcd38ae447b0491e022e" }
+source = { git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1#6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" }
 dependencies = [
     { name = "pyyaml" },
 ]
@@ -594,7 +594,7 @@ scope = [
 
 [[package]]
 name = "meds-algorithm-curiosity"
-version = "0.1.5"
+version = "0.1.7"
 source = { editable = "." }
 dependencies = [
     { name = "aces-relaxations" },
@@ -616,9 +616,9 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aces-relaxations", specifier = "==0.1.0" },
-    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", git = "https://github.com/McDermottHealthAI/meds-algorithm?branch=scope-materialized-summaries" },
-    { name = "meds-algorithm", extras = ["data", "scope"], git = "https://github.com/McDermottHealthAI/meds-algorithm?branch=scope-materialized-summaries" },
-    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", git = "https://github.com/McDermottHealthAI/meds-algorithm?branch=scope-materialized-summaries" },
+    { name = "meds-algorithm", extras = ["conformance"], marker = "extra == 'test'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" },
+    { name = "meds-algorithm", extras = ["data", "scope"], git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" },
+    { name = "meds-algorithm", extras = ["orchestration"], marker = "extra == 'orchestration'", git = "https://github.com/McDermottHealthAI/meds-algorithm?rev=6f6f3c566cf5452ab11376bfcd0b2a7703d4d5e1" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyyaml", specifier = ">=6" },
     { name = "torch", specifier = ">=2.6" },

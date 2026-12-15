@@ -306,7 +306,8 @@ def test_stage_1_checkpoint_is_reused_only_for_the_same_stage_1(tmp_path, caplog
     # A smaller micro-batch (e.g. after a GPU out-of-memory error) or another stage 2 reuses stage 1.
     with caplog.at_level("INFO", logger="curiosity_meds._model"):
         _, again = _model.pretrain(train, tuning, _tiny(extension_epochs=2.0, batch_size=1, checkpoint_dir=tmp_path), 10, 0, seed=0)
-    assert again["stage1_checkpoint"] == {"path": first["stage1_checkpoint"]["path"], "reused": True}
+    assert again["stage1_checkpoint"] == {"path": first["stage1_checkpoint"]["path"], "reused": True,
+                                         "resumed_after_epoch": None}
     assert again["history"] == first["history"] and again["optimizer_steps"] == first["optimizer_steps"]
     assert "stage 1: reusing checkpoint" in caplog.text and "stage 2: context 32" in caplog.text
     # Other stage-1 settings, seeds or data train stage 1 again.
