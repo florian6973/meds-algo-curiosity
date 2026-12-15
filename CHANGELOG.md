@@ -19,6 +19,21 @@
   The futures do not depend on the task; without the arguments the step runs as before. The MEDS-DEV descriptor
   (`algorithms/zero_shot_materialized/model.yaml`) passes `{task_criteria_path}` and `{predicates_path}` to it.
 
+- `pretrain` resumes after being killed (a MIMIC-IV run has a 48 h SLURM limit). 0.1.6 saved stage 1 only once
+  finished, and only with `checkpoint_dir` set, so a job killed at epoch 7 of 20 started again at epoch 1. Stage 1
+  now saves its whole state after every epoch (model, optimizer, learning-rate schedule, numpy and torch random
+  states, history, best epoch's weights and loss, early-stopping counter, step, next epoch; atomically: a partial
+  file renamed over the previous one) and a rerun continues after the last saved epoch ("stage 1: resuming from
+  checkpoint ... after epoch k/N") with the same history and weights as an uninterrupted run (bitwise on CPU). A
+  finished stage 1 is skipped as before. Stage 2 (about 1.5 passes at twice the context, hours on MIMIC-IV) saves
+  its state after every pass and deletes it when done. Checkpoints are reused only under the same stage-1 key
+  (training and tuning tokens, seed, vocabulary, stage-1 settings), and stage 2's only with the same stage-2 settings.
+  Without `checkpoint_dir` they go to `<input_data_dir>/.curiosity-checkpoints/`: the runner publishes the output
+  from a staging directory it deletes on failure and replaces the output on `do_overwrite`, whereas a rerun reads
+  the same prepared-data directory; they are removed once the model is saved. An explicit `checkpoint_dir` wins
+  and is kept. The CLI turns SIGTERM (SLURM's signal at the time limit) into an exit that runs cleanup, so the
+  runner releases its `.<output>.lock`; otherwise the retry stopped at "Artifact is locked".
+
 ## 0.1.6 (2026-12-13)
 
 - SGLang backend: re-prompts keep `generation_context - max_new_tokens - 1` tokens, since SGLang rejects a request

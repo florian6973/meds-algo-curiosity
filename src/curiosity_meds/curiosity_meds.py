@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -174,6 +175,32 @@ def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _mod
     return _model.Sequences.from_parts(tokens, lengths)
 
 
+CHECKPOINT_DIR_NAME = ".curiosity-checkpoints"
+
+
+def _default_checkpoint_dir(data: Path) -> Path | None:
+    """Where ``pretrain`` keeps its checkpoints when ``checkpoint_dir`` is None: ``<input_data_dir>/.curiosity-checkpoints``.
+
+    Not under ``output_pretrained_algorithm_dir``: the runner writes the step into a fresh staging directory next to
+    it (``.<name>.staging-<random>``), deletes that directory when the step fails, and on ``do_overwrite`` replaces
+    the output directory wholesale, so nothing there survives a killed or rerun step. The prepared-data directory
+    is the step's input: a rerun reads the same one, and the runner never deletes or replaces it. Its payload files
+    (``vocabulary.json``, ``payload.json``, ``events/``, ``subjects/``) are untouched, and its manifest records only
+    their provenance, so a hidden subdirectory changes neither. None (no checkpoints, with a warning) when the
+    directory is not writable, e.g. a read-only mount."""
+    directory = Path(data) / CHECKPOINT_DIR_NAME
+    try:
+        directory.mkdir(exist_ok=True)
+    except OSError as error:
+        log.warning("pretrain: no checkpoints (cannot create %s: %s); set checkpoint_dir to resume a killed run",
+                    directory, error)
+        return None
+    if not os.access(directory, os.W_OK):
+        log.warning("pretrain: no checkpoints (%s is not writable); set checkpoint_dir to resume a killed run", directory)
+        return None
+    return directory
+
+
 class Curiosity(ZeroShotMaterializedAlgorithm):
     name = "curiosity_meds"
     config_type = CuriosityConfig
@@ -258,10 +285,20 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
         data = request.data.directory
         vocabulary = _Vocabulary.load(data / "vocabulary.json")
         train, tuning = (_training_sequences(vocabulary, data, split) for split in ("train", "tuning"))
+        checkpoints = self.config.checkpoint_dir or _default_checkpoint_dir(data)
         model, summary = _model.pretrain(
             train, tuning, self.config, len(vocabulary.tokens), vocabulary.ids[PAD], request.execution.seed,
+            checkpoints,
         )
         model.save_pretrained(request.output.directory / "model")
+        if self.config.checkpoint_dir is None and summary["stage1_checkpoint"] is not None:
+            # The default location is scratch space for a retry: free it once the model is saved.
+            Path(summary["stage1_checkpoint"]["path"]).unlink(missing_ok=True)
+            summary["stage1_checkpoint"]["removed"] = True
+            try:
+                checkpoints.rmdir()
+            except OSError:  # another run's checkpoints are still there
+                pass
         (request.output.directory / "payload.json").write_text(json.dumps({
             "vocabulary": _payload(data)["vocabulary"], "training": summary,
         }, indent=1))

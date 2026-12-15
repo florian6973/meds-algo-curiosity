@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import time
 from pathlib import Path
 
@@ -198,12 +199,46 @@ def _evaluate(model, windows: np.ndarray, config: CuriosityConfig, pad_id: int, 
     return total / max(count, 1)
 
 
+def _stage2_key(config: CuriosityConfig, stage1_key: str) -> str:
+    """Identity of a stage-2 run: its stage 1 and the stage-2 settings (``batch_size`` excluded, as in stage 1)."""
+    settings = [stage1_key, config.extended_context_length, config.extension_warmup_epochs, config.extension_epochs]
+    return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+
+
+def _save(path: Path, state: dict) -> None:
+    """Write ``state`` atomically: to a partial file of this process, then renamed over ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
+    torch.save(state, partial)
+    partial.replace(path)
+
+
+def _rng_state(rng: np.random.Generator, device: torch.device) -> dict:
+    """The random state training draws from: the epoch permutations (numpy) and dropout (torch)."""
+    return {"rng": rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else None}
+
+
+def _restore_rng(rng: np.random.Generator, state: dict) -> None:
+    rng.bit_generator.state = state["rng"]
+    if state.get("torch_rng") is not None:  # absent from 0.1.6 checkpoints
+        torch.set_rng_state(state["torch_rng"].cpu())
+    if state.get("cuda_rng") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda_rng"]])
+
+
 def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.ndarray], config: CuriosityConfig, vocab_size: int,
-             pad_id: int, seed: int):
+             pad_id: int, seed: int, checkpoint_dir: Path | None = None):
     """Stage 1: AdamW with linear warmup then cosine decay to ``final_lr_ratio`` (0226: 10x decay) at
     ``context_length``; keep the epoch with the lowest tuning loss and stop after ``early_stopping_patience`` epochs
     without improvement. Stage 2 (0826 Sec. 3.2): ``extension_warmup_epochs`` plus ``extension_epochs``
-    passes at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine)."""
+    passes at ``extended_context_length`` with unscaled RoPE, at the final stage-1 learning rate (routine).
+
+    Checkpoints (in ``checkpoint_dir``, else ``config.checkpoint_dir``; none if both are None): stage 1 saves its
+    whole state after every epoch (model, optimizer, schedule, random states, history, best epoch's weights, early
+    stopping counter), then once finished the kept model. A run with the same stage-1 key (``_stage1_key``) skips a
+    finished stage 1 and continues an unfinished one after its last saved epoch, with the same result as without
+    the interruption. Stage 2 saves its state after every pass over the data and deletes it when done."""
     train, tuning = Sequences.of(train), Sequences.of(tuning)
     _seeded(seed)
     device = _device(config)
@@ -225,25 +260,37 @@ def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.nd
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
-    history, best, best_state, stale, step = [], math.inf, None, 0, 0
-    checkpoint, resumed = None, False
-    if config.checkpoint_dir is not None:
+    history, best, best_state, stale, step, first_epoch, stop = [], math.inf, None, 0, 0, 0, False
+    checkpoint, stage2_checkpoint, resumed, resumed_after = None, None, False, None
+    directory = checkpoint_dir if checkpoint_dir is not None else config.checkpoint_dir
+    if directory is not None:
         key = _stage1_key(config, train, tuning, vocab_size, pad_id, seed)
-        checkpoint = Path(config.checkpoint_dir) / f"stage1-{key[:32]}.pt"
+        checkpoint = Path(directory) / f"stage1-{key[:32]}.pt"
+        stage2_checkpoint = Path(directory) / f"stage2-{_stage2_key(config, key)[:32]}.pt"
+    state = None
     if checkpoint is not None and checkpoint.is_file():
         state = torch.load(checkpoint, map_location=device, weights_only=False)
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
-        rng.bit_generator.state = state["rng"]
+        _restore_rng(rng, state)
         history, best, step = state["history"], state["best"], state["step"]
+    if state is not None and state.get("finished", True):  # 0.1.6 saved finished stage 1s only
         best_state, resumed = (True if state["kept_best"] else None), True
         log.info("stage 1: reusing checkpoint %s (%d optimizer steps, %d epochs)", checkpoint, step, len(history))
+    elif state is not None:
+        scheduler.load_state_dict(state["scheduler"])
+        best_state, stale, first_epoch, stop = state["best_state"], state["stale"], state["next_epoch"], state["stop"]
+        resumed_after = first_epoch
+        log.info("stage 1: resuming from checkpoint %s after epoch %d/%d (%d optimizer steps)", checkpoint,
+                 first_epoch, config.max_epochs, step)
     else:
         log.info("stage 1: context %d, up to %d epochs of %d optimizer steps (%d sequences each, micro-batch %d), "
                  "early stopping after %d epochs without improvement", config.context_length, config.max_epochs,
                  steps_per_epoch, config.sequences_per_step, config.batch_size, config.early_stopping_patience)
+    del state
     started = time.monotonic()
-    for epoch in range(0 if resumed else config.max_epochs):
+    epoch = config.max_epochs if resumed else first_epoch
+    while epoch < config.max_epochs and not stop:
         model.train()
         order = rng.permutation(len(train))
         windows = _pack(train, pad_id, config.context_length, order)
@@ -265,16 +312,21 @@ def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.nd
         log.info("stage 1 epoch %d/%d: train loss %.4f, tuning loss %s, %.0f s elapsed", epoch + 1, config.max_epochs,
                  history[-1]["train_loss"], "n/a" if tuning_loss is None else f"{tuning_loss:.4f}",
                  time.monotonic() - started)
-        if tuning_loss is None:
-            continue
-        if tuning_loss < best:
+        if tuning_loss is not None and tuning_loss < best:
             best, best_state, stale = tuning_loss, copy.deepcopy(model.state_dict()), 0
             log.info("stage 1: epoch %d is the best so far", epoch + 1)
-        else:
+        elif tuning_loss is not None:
             stale += 1
             if stale >= config.early_stopping_patience:
                 log.info("stage 1: stopping early after %d epochs without improvement", stale)
-                break
+                stop = True
+        epoch += 1
+        if checkpoint is not None and epoch < config.max_epochs and not stop:  # the last epoch: saved as finished below
+            _save(checkpoint, {"finished": False, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                               "scheduler": scheduler.state_dict(), **_rng_state(rng, device), "history": history,
+                               "best": best, "best_state": best_state, "stale": stale, "step": step,
+                               "next_epoch": epoch, "stop": stop})
+            log.info("stage 1: epoch %d/%d saved to %s", epoch, config.max_epochs, checkpoint)
     if not resumed:
         if best_state is not None:
             model.load_state_dict(best_state)
@@ -282,18 +334,17 @@ def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.nd
         else:
             log.info("stage 1 done: keeping the last epoch (no tuning data)")
         if checkpoint is not None:
-            checkpoint.parent.mkdir(parents=True, exist_ok=True)
-            partial = checkpoint.with_suffix(".partial")
-            torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "rng": rng.bit_generator.state,
-                        "history": history, "best": best, "step": step, "kept_best": best_state is not None}, partial)
-            partial.replace(checkpoint)
+            _save(checkpoint, {"finished": True, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                               **_rng_state(rng, device), "history": history, "best": best, "step": step,
+                               "kept_best": best_state is not None})
             log.info("stage 1: checkpoint saved to %s", checkpoint)
-    extension = _extend(model, optimizer, train, tuning, config, pad_id, rng, device)
+    extension = _extend(model, optimizer, train, tuning, config, pad_id, rng, device, stage2_checkpoint)
     summary = {
         "history": history,
         "optimizer_steps": step,
         "extension": extension,
-        "stage1_checkpoint": None if checkpoint is None else {"path": str(checkpoint), "reused": resumed},
+        "stage1_checkpoint": None if checkpoint is None else {
+            "path": str(checkpoint), "reused": resumed, "resumed_after_epoch": resumed_after},
         "best_tuning_loss": None if best_state is None else best,
         "parameters": sum(p.numel() for p in model.parameters()),
         "train_tokens_per_epoch": train.total,
@@ -302,8 +353,11 @@ def pretrain(train: Sequences | list[np.ndarray], tuning: Sequences | list[np.nd
     return model.cpu(), summary
 
 
-def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: int, rng, device) -> dict | None:
-    """Stage 2: continue at the extended context for a warm-up fraction of a pass, then ``extension_epochs`` passes."""
+def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: int, rng, device,
+            checkpoint: Path | None = None) -> dict | None:
+    """Stage 2: continue at the extended context for a warm-up fraction of a pass, then ``extension_epochs`` passes.
+    With ``checkpoint``, the state is saved after every full pass (each pass draws its own permutation, so a resumed
+    run continues identically) and deleted once stage 2 is done."""
     if not (config.extension_warmup_epochs or config.extension_epochs):
         return None
     length = config.extended_context_length
@@ -315,9 +369,18 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
     passes = config.extension_warmup_epochs + config.extension_epochs
     total = max(1, math.ceil(passes * steps_per_epoch))
     micro = _micro_batch(config, length)
+    step, losses, done = 0, [], 0
+    if checkpoint is not None and checkpoint.is_file():
+        state = torch.load(checkpoint, map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        _restore_rng(rng, state)
+        step, losses, done = state["step"], state["losses"], state["passes_done"]
+        del state
+        log.info("stage 2: resuming from checkpoint %s after pass %d (%d/%d optimizer steps)", checkpoint, done, step,
+                 total)
     log.info("stage 2: context %d, %d optimizer steps (%.3f passes of %d steps), micro-batch %d", length, total,
              passes, steps_per_epoch, micro)
-    step, losses = 0, []
     progress = _Progress("stage 2", total, config.sequences_per_step)
     model.train()
     while step < total and windows_per_epoch:
@@ -332,6 +395,13 @@ def _extend(model, optimizer, train, tuning, config: CuriosityConfig, pad_id: in
             optimizer.step()
             step += 1
             progress.step(step, float(np.mean(step_losses)), lr)
+        done += 1
+        if checkpoint is not None and step < total:
+            _save(checkpoint, {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                               **_rng_state(rng, device), "step": step, "losses": losses, "passes_done": done})
+            log.info("stage 2: pass %d saved to %s", done, checkpoint)
+    if checkpoint is not None:
+        checkpoint.unlink(missing_ok=True)
     tuning_windows = _pack(tuning, pad_id, length)
     tuning_loss = _evaluate(model, tuning_windows, config, pad_id, device, micro) if len(tuning_windows) else None
     log.info("stage 2 done: %d optimizer steps, train loss %s, tuning loss %s", step,
