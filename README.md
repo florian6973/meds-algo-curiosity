@@ -115,24 +115,26 @@ Reopen fitted artifacts on each step. Test config/request round trips and execut
 
 ## Scaling studies
 
-`CuriosityConfig` implements meds-algorithm's optional scaling interface (`meds_algorithm.scaling`), so
-[scale-ladder](https://github.com/mmcdermott/scale-ladder) can size, cost and plan Curiosity runs and draw isoFLOP
-curves. A *budget run* trains stage 1 for a fixed number of FLOPs under a cosine schedule and writes its tuning-loss
-curve to `<pretrained>/scaling/run.json`:
+`CuriosityConfig` implements meds-algorithm's optional scaling interface, so
+[scale-ladder](https://github.com/mmcdermott/scale-ladder) can plan Curiosity runs and draw isoFLOP curves. The
+workflow (environment, prepared data, study file, rounds of planning and training) is model-agnostic: follow
+[Scaling studies](https://meds-algorithm.readthedocs.io/en/latest/scaling/) with `curiosity-meds`,
+`--profile zero_shot_materialized` and `curiosity_meds.config:CuriosityConfig`. Curiosity supplies:
 
-```bash
-curiosity-meds pretrain --profile zero_shot_materialized input_data_dir=... output_pretrained_algorithm_dir=... \
-  config_file=run.yaml
-```
+- `configs/scaling/base.yaml`: the base configuration (32 sequences of 8,192 tokens per optimizer step, so a
+  1e15-FLOP run of the smallest model gets about 240 steps);
+- scale-ladder's `studies/curiosity.yaml`: a study with run budgets 1e15, 1e16 and 1e17.
 
-`run.yaml` is `configs/scaling/base.yaml` plus the run's `train_flops_budget`, `learning_rate`, `reference_heads`,
-`num_layers` and `capacity: 1.0`; scale-ladder's `--write-configs` writes these files for its suggested runs.
+What Curiosity counts and does:
 
-`n_params()` counts non-embedding parameters; the FLOP count includes the tied output projection, which is most of
-the compute at small widths, so it needs the dataset's vocabulary size: `with_data(<preprocess_data artifact>)`
-reads it from `vocabulary.json` (scale-ladder does this from its study's `prepared_data`). Only the `cosine` schedule exists, so each run gives one isoFLOP point (at its
-budget); an anytime schedule (`inv_sqrt` with weight averaging) would let one run serve every budget it passes.
-Budget runs do not checkpoint: keep them within one job's time limit.
+- `n_params()`: non-embedding parameters (every parameter but the tied token embedding). FLOPs per token include the
+  tied output projection, most of the compute at small widths, so they need the vocabulary size:
+  `with_data(<preprocess_data artifact>)` reads it from `vocabulary.json`, and pretraining fills it in.
+- `config_for_params(n, aspect=64, min_layers=2, max_layers=48)`: heads of `head_dim`, `layers = round(width / aspect)`.
+- A budget run (`train_flops_budget`) trains stage 1 only, under a cosine schedule over exactly the steps the budget
+  buys, without early stopping, and writes `<pretrained>/scaling/run.json`. Only `cosine` exists, so each run is one
+  isoFLOP point; an anytime schedule (`inv_sqrt` with weight averaging) would let one run serve every budget it
+  passes. Budget runs do not checkpoint: keep each within one job's time limit.
 
 ## SGLang backend
 
