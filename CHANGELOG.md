@@ -1,6 +1,6 @@
 # Changes
 
-## 0.1.9 (2026-12-15)
+## 0.1.9 (2026-12-16)
 
 - Scaling studies: `CuriosityConfig.train_windows`, filled by `with_data` from a prepared artifact's train split: how
   many `context_length`-token windows one pass of pretraining covers, so a budget run's epochs are its tokens /
