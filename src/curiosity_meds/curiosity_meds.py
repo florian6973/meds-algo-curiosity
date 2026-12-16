@@ -175,6 +175,12 @@ def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _mod
     return _model.Sequences.from_parts(tokens, lengths)
 
 
+def training_windows(data: Path, length: int) -> int:
+    """How many ``length``-token windows the prepared train split packs into: what one pass of pretraining covers."""
+    vocabulary = _Vocabulary.load(Path(data) / "vocabulary.json")
+    return _model._windows(_training_sequences(vocabulary, Path(data), "train"), length)
+
+
 CHECKPOINT_DIR_NAME = ".curiosity-checkpoints"
 
 
