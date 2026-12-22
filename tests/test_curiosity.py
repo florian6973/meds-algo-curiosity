@@ -4,6 +4,7 @@ sampling and Eq. 2 aggregation."""
 import dataclasses
 import json
 import random
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -620,3 +621,31 @@ def test_with_data_counts_the_training_windows(tmp_path, vocabulary):
     assert CONFIG.with_data(tmp_path / "vocabulary_only").train_windows is None
     with pytest.raises(ValueError, match="train_windows"):
         CuriosityConfig(train_windows=-1)
+
+
+def test_preprocess_stores_the_training_sequences_pretraining_reads(signal_run, tmp_path):
+    """preprocess_data stores the train and tuning splits' training sequences (sequences/<split>/), exactly the ones
+    built from the stored events, and pretraining reads them; an artifact without them (0.1.9 and earlier) still
+    works, by building them from the events."""
+    from curiosity_meds.curiosity_meds import SEQUENCES_DIR, _build_sequences, _training_sequences
+
+    data = signal_run.artifacts["preprocess_data"]
+    vocabulary = _Vocabulary.load(data / "vocabulary.json")
+    payload = json.loads((data / "payload.json").read_text())
+    for split in ("train", "tuning"):
+        built, stored = _build_sequences(vocabulary, data, split), _training_sequences(vocabulary, data, split)
+        assert (data / SEQUENCES_DIR / split / "tokens.npy").exists()
+        assert stored.tokens.dtype == np.int32 and len(built) > 0
+        assert np.array_equal(stored.tokens, built.tokens) and np.array_equal(stored.offsets, built.offsets)
+        assert payload["training_sequences"][split] == {"sequences": len(built), "tokens": built.total}
+    # an older artifact: the same events without the stored sequences
+    old = tmp_path / "old"
+    shutil.copytree(data, old, ignore=shutil.ignore_patterns(SEQUENCES_DIR))
+    again = _training_sequences(vocabulary, old, "train")
+    assert np.array_equal(again.tokens, _training_sequences(vocabulary, data, "train").tokens)
+    # inconsistent stored sequences are rejected, not trained on
+    (old / SEQUENCES_DIR / "train").mkdir(parents=True)
+    np.save(old / SEQUENCES_DIR / "train" / "offsets.npy", np.array([0, 5], dtype=np.int64))
+    np.save(old / SEQUENCES_DIR / "train" / "tokens.npy", np.zeros(3, dtype=np.int32))
+    with pytest.raises(ValueError, match="inconsistent"):
+        _training_sequences(vocabulary, old, "train")

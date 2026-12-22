@@ -161,8 +161,12 @@ def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:
     )
 
 
-def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _model.Sequences:
-    """Every training sequence of a prepared split, in shard then subject order, as one flat int32 token array."""
+SEQUENCES_DIR = "sequences"
+
+
+def _build_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _model.Sequences:
+    """Every training sequence of a prepared split, built from its events, in shard then subject order, as one flat
+    int32 token array."""
     tokens, lengths = [], []
     for shard in sorted((data / "events" / split).rglob("*.parquet")):
         subjects = pl.read_parquet(data / "subjects" / split / shard.relative_to(data / "events" / split))
@@ -173,6 +177,26 @@ def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _mod
         lengths.append(column.list.len().to_numpy().astype(np.int64))
         tokens.append(flat.to_numpy().astype(np.int32, copy=False))
     return _model.Sequences.from_parts(tokens, lengths)
+
+
+def _save_sequences(sequences: _model.Sequences, directory: Path) -> None:
+    """Write a split's training sequences as ``tokens.npy`` (int32) and ``offsets.npy`` (int64)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    np.save(directory / "tokens.npy", np.ascontiguousarray(sequences.tokens, dtype=np.int32))
+    np.save(directory / "offsets.npy", np.ascontiguousarray(sequences.offsets, dtype=np.int64))
+
+
+def _training_sequences(vocabulary: _Vocabulary, data: Path, split: str) -> _model.Sequences:
+    """Every training sequence of a prepared split: the ones ``preprocess_data`` stored under ``sequences/<split>/``
+    (0.1.10 on), or, for an artifact without them, built from its events (the same sequences, slower: on MIMIC-IV
+    building the train split takes about 40 minutes)."""
+    stored = Path(data) / SEQUENCES_DIR / split
+    if (stored / "tokens.npy").exists() and (stored / "offsets.npy").exists():
+        tokens, offsets = np.load(stored / "tokens.npy"), np.load(stored / "offsets.npy")
+        if offsets.ndim != 1 or len(offsets) < 1 or offsets[0] != 0 or offsets[-1] != len(tokens):
+            raise ValueError(f"{stored} holds inconsistent sequences")
+        return _model.Sequences(tokens, offsets)
+    return _build_sequences(vocabulary, Path(data), split)
 
 
 def training_windows(data: Path, length: int) -> int:
@@ -236,8 +260,10 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
     def preprocess_data(self, request: PreprocessDataRequest) -> PayloadMetadata:
         """Fit the vocabulary and value buckets on the train split only, then write every split's events with them.
 
-        Sequences are not stored: pretraining and inference build them from the events (``_Vocabulary.sequences``),
-        so a prompt is assembled from what is recorded at or before its prediction time only."""
+        The train and tuning splits' training sequences (every event of each subject) are also stored, under
+        ``sequences/<split>/``, so each pretraining run reads them instead of rebuilding them. Prompts are not stored:
+        inference builds them from the events (``_Vocabulary.sequences``), so a prompt is assembled from what is
+        recorded at or before its prediction time only."""
         config, output = self.config, request.output.directory
         splits = sorted(path.name for path in (Path(request.meds_dir) / "data").iterdir() if path.is_dir())
         if "train" not in splits or not _shards(request.meds_dir, "train"):
@@ -259,6 +285,12 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                     table.write_parquet(target)
                 n_subjects, n_events = counts.get(split, (0, 0))
                 counts[split] = (n_subjects + subjects.height, n_events + events.height)
+        stored = {}
+        for split in ("train", "tuning"):
+            if split in splits:
+                sequences = _build_sequences(vocabulary, output, split)
+                _save_sequences(sequences, output / SEQUENCES_DIR / split)
+                stored[split] = {"sequences": len(sequences), "tokens": sequences.total}
         (output / "payload.json").write_text(json.dumps({
             "vocabulary": _digest(output / "vocabulary.json"),
             "vocabulary_size": len(vocabulary.tokens),
@@ -267,6 +299,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
                 "path": str(config.hierarchy_file), "digest": _digest(config.hierarchy_file)},
             "meds_shards": {str(p.relative_to(request.meds_dir)): _digest(p) for s in splits for p in _shards(request.meds_dir, s)},
             "splits": {split: {"subjects": n, "events": e} for split, (n, e) in counts.items()},
+            "training_sequences": stored,
         }, indent=1))
         return PayloadMetadata("curiosity-events", 2)
 
