@@ -593,7 +593,7 @@ orchestration = [
 
 [[package]]
 name = "meds-algorithm-curiosity"
-version = "0.1.9"
+version = "0.1.10"
 source = { editable = "." }
 dependencies = [
     { name = "aces-relaxations" },

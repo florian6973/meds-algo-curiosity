@@ -1,5 +1,16 @@
 # Changes
 
+## 0.1.10 (2026-12-22)
+
+- `preprocess_data` stores the train and tuning splits' training sequences (`sequences/<split>/tokens.npy`, int32,
+  and `offsets.npy`), and `pretrain` (and `with_data`'s `train_windows`) read them instead of rebuilding them from
+  the events in every run. Building them is CPU work proportional to the dataset (about 0.9 us per token): on
+  MIMIC-IV (1.3B training and tuning tokens) it added about 40 minutes to every pretraining run, with the GPU idle,
+  which dominated the short budget runs of a scaling study. The stored sequences are exactly the ones built from
+  the events (tested), so training is unchanged; `payload.json` records each split's sequence and token counts.
+  Artifacts prepared by 0.1.9 and earlier (no `sequences/`) still work: their sequences are built as before.
+  Prompts for inference are still built from the events, at each prediction time.
+
 ## 0.1.9 (2026-12-16)
 
 - Scaling studies: `CuriosityConfig.train_windows`, filled by `with_data` from a prepared artifact's train split: how
