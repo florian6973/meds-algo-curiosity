@@ -6,14 +6,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 from meds_algorithm import AlgorithmRepository, PayloadMetadata, RelaxationLedger, ZeroShotMaterializedAlgorithm
+from meds_algorithm.algorithms import request_type
 from meds_algorithm.requests import (
     InferTrajectoriesRequest,
     PredictZeroShotMaterializedRequest,
@@ -116,6 +119,41 @@ def check_task_generable(data_dir: Path, task: TaskSpec) -> None:
 EARLY_TASK_ARGUMENTS = ("external_task_criteria_file", "external_predicates_file")
 
 
+def task_horizon_days(task) -> float | None:
+    """How far after the prediction time the task looks, in days: the furthest fixed offset reached by any branch of
+    the task's normal form whose windows are all fixed offsets (aces_relaxations). None when the task is not
+    future-only, when no branch is all fixed offsets, or when the normal form cannot be built."""
+    from aces_relaxations import is_future_only, normalize
+
+    try:
+        if not is_future_only(task):
+            return None
+        furthest = None
+        for branch in normalize(task).branches:
+            if not all(edge.is_temporal for edge in branch.edges):
+                continue
+            position = reached = 0.0
+            for edge in branch.edges:
+                position += edge.days
+                reached = max(reached, position)
+            furthest = reached if furthest is None else max(furthest, reached)
+        return furthest
+    except Exception as error:  # noqa: BLE001 - an unsupported construct: keep the configured horizon
+        log.warning("task horizon: not derived (%s: %s); keeping horizon_days", type(error).__name__, error)
+        return None
+
+
+def with_task_horizon(config: CuriosityConfig, task) -> CuriosityConfig:
+    """``config`` with the horizon and attempts ``horizon_from_task`` gives for this task (see the field notes)."""
+    days = task_horizon_days(task) if config.horizon_from_task else None
+    if days is None or days <= config.horizon_days:
+        return config
+    attempts = math.ceil(config.max_attempts * days / config.horizon_days)
+    log.info("task horizon: %.0f days (configured %.0f): generating to it with up to %d attempts (configured %d)",
+             days, config.horizon_days, attempts, config.max_attempts)
+    return replace(config, horizon_days=days, max_attempts=attempts)
+
+
 def _early_task_check(step: str, arguments: dict) -> dict:
     """Without the optional task files: run ``check_task_generable`` first when ``infer_trajectories`` gets them."""
     if step != "infer_trajectories" or not any(key in arguments for key in EARLY_TASK_ARGUMENTS):
@@ -132,10 +170,28 @@ def _early_task_check(step: str, arguments: dict) -> dict:
 
 
 class CuriosityRepository(AlgorithmRepository):
-    """``AlgorithmRepository`` whose ``infer_trajectories`` also accepts the task files for an early task check."""
+    """``AlgorithmRepository`` whose ``infer_trajectories`` also accepts the task files: an early task check, and the
+    generation horizon taken from the task (``horizon_from_task``)."""
 
     def run(self, step: str, arguments: dict, *, profile=None):
-        return super().run(step, _early_task_check(step, arguments), profile=profile)
+        task = None
+        if step == "infer_trajectories" and arguments.get("external_task_criteria_file"):
+            task = TaskSpec(criteria_file=arguments["external_task_criteria_file"],
+                            predicates_file=arguments.get("external_predicates_file") or None)
+        arguments = _early_task_check(step, arguments)
+        if task is None:
+            return super().run(step, arguments, profile=profile)
+        # AlgorithmRepository.run, with the config's horizon set from the task
+        profile = self.select_profile(profile)
+        arguments = dict(arguments)
+        implementation = self.implementations[profile]
+        config_file = arguments.pop("config_file", None)
+        config = implementation.config_type.from_file(config_file) if config_file else implementation.config_type()
+        evaluation = arguments.pop("external_evaluation_labels_dir", None)
+        return self.runner.run(
+            implementation(with_task_horizon(config, _load_task(task))), step,
+            request_type(profile, step).from_arguments(arguments), profile=profile, evaluation_labels_dir=evaluation,
+        )
 
 
 def _aggregate(outcomes: pl.DataFrame, fallback: float) -> pl.DataFrame:

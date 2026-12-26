@@ -172,3 +172,62 @@ def test_both_steps_give_the_same_verdict(signal_run, tmp_path, variant):
         later = str(error)
     assert early == later
     assert (early is None) == VARIANTS[variant][1]
+
+
+# ---- the generation horizon taken from the task ----------------------------------------------------------------
+
+def _offset_task(tmp_path, days: int):
+    """A future-only task: the label (death) counted from 30 days after the prediction time to ``days`` after it."""
+    path = tmp_path / f"offset_{days}.yaml"
+    path.write_text(f"""predicates:
+  death:
+    code: {{regex: "MEDS_DEATH.*"}}
+  admission:
+    code: {{regex: "^ICU_ADMISSION//.*"}}
+trigger: admission
+windows:
+  input:
+    start: null
+    end: trigger
+    start_inclusive: true
+    end_inclusive: true
+    index_timestamp: end
+  blackout:
+    start: input.end
+    end: start + 30d
+    start_inclusive: false
+    end_inclusive: true
+  target:
+    start: blackout.end
+    end: start + {days - 30}d
+    start_inclusive: false
+    end_inclusive: true
+    label: death
+""")
+    return path
+
+
+def test_the_horizon_is_the_task_windows_reach(tmp_path):
+    from curiosity_meds.curiosity_meds import task_horizon_days, with_task_horizon
+
+    long = TaskExtractorConfig.load(_offset_task(tmp_path, 1825))
+    assert task_horizon_days(long) == pytest.approx(1825)
+    config = CuriosityConfig(horizon_days=365.0, max_attempts=5)
+    longer = with_task_horizon(config, long)
+    assert longer.horizon_days == pytest.approx(1825) and longer.max_attempts == 25  # same tokens per day
+    short = TaskExtractorConfig.load(_offset_task(tmp_path, 90))
+    assert task_horizon_days(short) == pytest.approx(90)
+    assert with_task_horizon(config, short) is config  # a shorter task keeps the configured horizon
+    off = CuriosityConfig(horizon_days=365.0, horizon_from_task=False)
+    assert with_task_horizon(off, long) is off
+
+
+def test_an_event_bound_task_keeps_the_configured_horizon():
+    from curiosity_meds.curiosity_meds import task_horizon_days
+
+    task = _load_fixture_task()
+    assert task_horizon_days(task) is None or task_horizon_days(task) <= 365
+
+
+def _load_fixture_task():
+    return TaskExtractorConfig.load(TASK_FILE, PREDICATES_FILE)
