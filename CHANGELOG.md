@@ -1,5 +1,19 @@
 # Changes
 
+## 0.1.11 (2026-12-26)
+
+- Futures are generated to the task's horizon (`horizon_from_task`, default true). When `infer_trajectories` is
+  given the task files (`external_task_criteria_file`, `external_predicates_file`), the horizon becomes
+  max(`horizon_days`, the task's horizon): the furthest fixed offset after the prediction time reached by any
+  all-temporal branch of the task's normal form (`aces_relaxations`), e.g. 1,825 days for a label window 30 + 1,795
+  days ahead. `max_attempts` scales by the same ratio, so the token budget per day of future is unchanged. Before,
+  every future stopped at 365 days, so on 730- to 2,190-day tasks the label could not be resolved after year one.
+  Tasks that are not future-only, or whose windows end at an event, keep `horizon_days`.
+- SGLang generation checks the horizon between chunks (`generation_chunk_tokens`, default 512): each attempt's
+  `max_new_tokens` are asked for in calls of at most that many tokens, and a future that passes its horizon stops
+  within one chunk instead of generating to the end of the attempt. The model sees the same context as with one call
+  per attempt; `generation_chunk_tokens: null` reproduces the futures of 0.1.10.
+
 ## 0.1.10 (2026-12-22)
 
 - `preprocess_data` stores the train and tuning splits' training sequences (`sequences/<split>/tokens.npy`, int32,

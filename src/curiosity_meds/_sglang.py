@@ -40,7 +40,7 @@ def open_engine(directory: Path, config: CuriosityConfig, seed: int):
     )
 
 
-def future_seed(key_seed: int, future: int, attempt: int) -> int:
+def future_seed(key_seed: int, future: int, attempt: int | str) -> int:
     """SGLang ``sampling_seed`` of one attempt of one future: independent of batching and of the other futures."""
     digest = hashlib.sha256(f"{key_seed}:{future}:{attempt}".encode()).digest()
     return int.from_bytes(digest[:8], "little") & (2**63 - 1)
@@ -51,8 +51,9 @@ def generate_many(engine, prompts: list[list[int]], seeds: list[int], config: Cu
     """``n_samples`` futures per prompt as ``(tokens, stop reason)``, like ``_model.generate_many``.
 
     Each attempt asks SGLang for up to ``max_new_tokens`` tokens at ``temperature`` (no top-k/top-p/min-p), stopping
-    at a stop token; the horizon is applied afterwards: a future is cut after the token whose time passes the horizon
-    (a stop token takes precedence, as in the "hf" loop). Futures still running are re-prompted with the most recent
+    at a stop token, in calls of at most ``generation_chunk_tokens`` tokens; the horizon is applied after each call: a
+    future is cut after the token whose time passes the horizon (a stop token takes precedence, as in the "hf" loop)
+    and is not continued. Futures still running are re-prompted with the most recent
     ``generation_context - max_new_tokens - 1`` tokens of prompt + future (SGLang requires prompt + ``max_new_tokens``
     to stay below the context length, so one token less than the "hf" loop keeps). Rows are sorted by prompt so the futures of a
     prompt share an engine call (SGLang's prefix cache then computes the prompt once). ``progress(done, total)`` is
@@ -67,6 +68,7 @@ def generate_many(engine, prompts: list[list[int]], seeds: list[int], config: Cu
     order = sorted(range(len(prompts)), key=lambda i: (len(prompts[i]), i))
     rows = [(i, j) for i in order for j in range(n)]
     size = config.generation_batch_size or _FUTURES_PER_CALL
+    step = min(config.generation_chunk_tokens or budget, budget)
     results: list[list] = [[None] * n for _ in prompts]
     finished = 0
     for first in range(0, len(rows), size):
@@ -78,29 +80,43 @@ def generate_many(engine, prompts: list[list[int]], seeds: list[int], config: Cu
             live = [r for r, reason in enumerate(reasons) if reason is None]
             if not live:
                 break
-            outputs = engine.generate(
-                input_ids=[(prompts[batch[r][0]][-window:] + futures[r])[-window:] for r in live],
-                sampling_params=[{
-                    "max_new_tokens": budget, "temperature": config.temperature, "top_p": 1.0, "top_k": -1,
-                    "min_p": 0.0, "stop_token_ids": sorted(stop_ids) or None,
-                    "sampling_seed": future_seed(seeds[batch[r][0]], batch[r][1], attempt),
-                } for r in live],
-            )
-            if len(outputs) != len(live):
-                raise RuntimeError(f"SGLang returned {len(outputs)} outputs for {len(live)} requests")
-            for r, output in zip(live, outputs):
-                tokens = _new_tokens(output)
-                if not tokens:
-                    continue
-                ids = np.asarray(tokens, dtype=np.int64)
-                clock = np.cumsum(np.concatenate(([elapsed[r]], seconds[ids])))[1:]  # the "hf" summation order
-                ended = stops[ids] | (clock > horizon)
-                if ended.any():
-                    k = int(np.argmax(ended))
-                    reasons[r] = stop_ids[tokens[k]] if stops[ids[k]] else "horizon"
-                    tokens = tokens[: k + 1]
-                futures[r] += tokens
-                elapsed[r] = float(clock[len(tokens) - 1])
+            # The attempt's context is fixed at its start (as before); its max_new_tokens are asked for in chunks of
+            # generation_chunk_tokens, with the horizon checked after each, so a future past its horizon stops within
+            # one chunk instead of running to the attempt's budget. Chunk 0 keeps the attempt's seed: with chunks of
+            # at least max_new_tokens, futures are those of one call per attempt.
+            base = {r: (prompts[batch[r][0]][-window:] + futures[r])[-window:] for r in live}
+            produced = {r: 0 for r in live}
+            stalled: set[int] = set()
+            for chunk in range(budget):
+                active = [r for r in live if reasons[r] is None and produced[r] < budget and r not in stalled]
+                if not active:
+                    break
+                outputs = engine.generate(
+                    input_ids=[base[r] + futures[r][len(futures[r]) - produced[r]:] for r in active],
+                    sampling_params=[{
+                        "max_new_tokens": min(step, budget - produced[r]), "temperature": config.temperature,
+                        "top_p": 1.0, "top_k": -1, "min_p": 0.0, "stop_token_ids": sorted(stop_ids) or None,
+                        "sampling_seed": future_seed(seeds[batch[r][0]], batch[r][1],
+                                                     attempt if chunk == 0 else f"{attempt}.{chunk}"),
+                    } for r in active],
+                )
+                if len(outputs) != len(active):
+                    raise RuntimeError(f"SGLang returned {len(outputs)} outputs for {len(active)} requests")
+                for r, output in zip(active, outputs):
+                    tokens = _new_tokens(output)
+                    if not tokens:
+                        stalled.add(r)
+                        continue
+                    ids = np.asarray(tokens, dtype=np.int64)
+                    clock = np.cumsum(np.concatenate(([elapsed[r]], seconds[ids])))[1:]  # the "hf" summation order
+                    ended = stops[ids] | (clock > horizon)
+                    if ended.any():
+                        k = int(np.argmax(ended))
+                        reasons[r] = stop_ids[tokens[k]] if stops[ids[k]] else "horizon"
+                        tokens = tokens[: k + 1]
+                    futures[r] += tokens
+                    produced[r] += len(tokens)
+                    elapsed[r] = float(clock[len(tokens) - 1])
         for (i, j), tokens, reason in zip(batch, futures, reasons):
             results[i][j] = (tokens, reason or "token_budget")
         finished += sum(1 for _, j in batch if j == n - 1)
