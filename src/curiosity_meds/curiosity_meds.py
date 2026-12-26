@@ -143,15 +143,17 @@ def task_horizon_days(task) -> float | None:
         return None
 
 
-def with_task_horizon(config: CuriosityConfig, task) -> CuriosityConfig:
-    """``config`` with the horizon and attempts ``horizon_from_task`` gives for this task (see the field notes)."""
+def task_generation_settings(config: CuriosityConfig, task) -> dict:
+    """The generation settings ``horizon_from_task`` changes for this task (see the field notes): ``horizon_days``
+    and ``max_attempts``, or nothing. They are applied to generation only (``Curiosity.generation_settings``): the
+    algorithm's configuration stays the one recorded with the pretrained model, which ``validate_inputs`` checks."""
     days = task_horizon_days(task) if config.horizon_from_task else None
     if days is None or days <= config.horizon_days:
-        return config
+        return {}
     attempts = math.ceil(config.max_attempts * days / config.horizon_days)
     log.info("task horizon: %.0f days (configured %.0f): generating to it with up to %d attempts (configured %d)",
              days, config.horizon_days, attempts, config.max_attempts)
-    return replace(config, horizon_days=days, max_attempts=attempts)
+    return {"horizon_days": days, "max_attempts": attempts}
 
 
 def _early_task_check(step: str, arguments: dict) -> dict:
@@ -188,8 +190,10 @@ class CuriosityRepository(AlgorithmRepository):
         config_file = arguments.pop("config_file", None)
         config = implementation.config_type.from_file(config_file) if config_file else implementation.config_type()
         evaluation = arguments.pop("external_evaluation_labels_dir", None)
+        algorithm = implementation(config)
+        algorithm.generation_settings = task_generation_settings(config, _load_task(task))
         return self.runner.run(
-            implementation(with_task_horizon(config, _load_task(task))), step,
+            algorithm, step,
             request_type(profile, step).from_arguments(arguments), profile=profile, evaluation_labels_dir=evaluation,
         )
 
@@ -288,6 +292,10 @@ def _default_checkpoint_dir(data: Path) -> Path | None:
 
 
 class Curiosity(ZeroShotMaterializedAlgorithm):
+    # Generation-only settings that override the configuration in infer_trajectories (the task's horizon, set by
+    # CuriosityRepository.run); recorded in the trajectories' payload.
+    generation_settings: dict = {}  # noqa: RUF012 - replaced per instance, never mutated
+
     name = "curiosity_meds"
     config_type = CuriosityConfig
 
@@ -412,7 +420,7 @@ class Curiosity(ZeroShotMaterializedAlgorithm):
     # ---- infer_trajectories --------------------------------------------------------------------------------
     def infer_trajectories(self, request: InferTrajectoriesRequest) -> PayloadMetadata:
         """``n_samples`` futures per key from its real history up to and including ``prediction_time``."""
-        config, data = self.config, request.data.directory
+        config, data = replace(self.config, **self.generation_settings), request.data.directory
         vocabulary = _Vocabulary.load(data / "vocabulary.json")
         ids = vocabulary.ids
         token_seconds = np.array([_token_seconds(t) if t.startswith("TIME//") else 0.0 for t in vocabulary.tokens])

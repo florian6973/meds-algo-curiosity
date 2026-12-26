@@ -122,6 +122,7 @@ def run_e2e(
     splits=("held_out",),
     config: CuriosityConfig | None = None,
     shuffle_outcomes: bool = False,
+    infer_task_criteria_file=None,
 ):
     """preprocess_data -> pretrain -> infer_trajectories -> predict through the core runner, one fresh algorithm
     instance per step. Without ``external_meds_dir`` it builds the synthetic fixture and its task.
@@ -159,6 +160,10 @@ def run_e2e(
         "input_pretrained_algorithm_dir": str(artifacts["pretrain"]),
         "external_index_dir": str(external_index_dir), "splits": list(splits),
         "output_trajectories_dir": str(artifacts["infer_trajectories"]), **common,
+        # As MEDS-DEV passes them (the generation horizon is then the task's): only when asked for.
+        **({"external_task_criteria_file": str(infer_task_criteria_file),
+            "external_predicates_file": str(external_predicates_file or PREDICATES_FILE)}
+           if infer_task_criteria_file is not None else {}),
     }, profile=profile)
     predict = {
         "input_data_dir": str(artifacts["preprocess_data"]),
