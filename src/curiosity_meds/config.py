@@ -112,6 +112,12 @@ class CuriosityConfig(ScalableNNConfig):
     max_new_tokens: int = 4000
     max_attempts: int = 5
     horizon_days: float = 365.0
+    # When infer_trajectories is given the task files (MEDS-DEV passes {task_criteria_path}), the horizon becomes
+    # max(horizon_days, the task's horizon): the furthest fixed offset after the prediction time that any window of
+    # the task's normal form reaches (aces_relaxations), e.g. 1,825 days for a label window 30 + 1,795 days ahead. A
+    # task whose windows end at an event, or that is not future-only, keeps horizon_days. max_attempts grows with
+    # the horizon (ceil(max_attempts x horizon / horizon_days)), so futures keep the same token budget per day.
+    horizon_from_task: bool = True
     # Generation engine (routine; speed only, IMPLEMENTATION_REPORT.md): "hf" runs this package's own loop;
     # "sglang" runs the same procedure (attempts, left-truncated re-prompts, stop tokens, horizon) on SGLang's offline
     # engine, CUDA only. SGLang is not a dependency of this package: see README "SGLang backend". With "sglang", futures
