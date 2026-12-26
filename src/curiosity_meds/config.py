@@ -111,6 +111,11 @@ class CuriosityConfig(ScalableNNConfig):
     temperature: float = 1.0
     max_new_tokens: int = 4000
     max_attempts: int = 5
+    # SGLang only: each attempt's max_new_tokens are asked for in calls of at most this many tokens, and the horizon
+    # is checked after each call, so a future that passes its horizon stops within one chunk instead of generating
+    # to the end of the attempt. The context the model sees is unchanged; None (or >= max_new_tokens) = one call per
+    # attempt, the futures of versions <= 0.1.10.
+    generation_chunk_tokens: int | None = 512
     horizon_days: float = 365.0
     # When infer_trajectories is given the task files (MEDS-DEV passes {task_criteria_path}), the horizon becomes
     # max(horizon_days, the task's horizon): the furthest fixed offset after the prediction time that any window of
@@ -258,6 +263,8 @@ class CuriosityConfig(ScalableNNConfig):
             raise ValueError("vocabulary_size must be positive or None")
         if self.train_windows is not None and self.train_windows < 0:
             raise ValueError("train_windows must be non-negative or None")
+        if self.generation_chunk_tokens is not None and self.generation_chunk_tokens < 1:
+            raise ValueError("generation_chunk_tokens must be positive (or None)")
         if self.generation_context <= self.max_new_tokens:
             raise ValueError("the generation context must exceed max_new_tokens to leave room for the prompt")
         if self.downsample_hours is not None and self.downsample_hours <= 0:

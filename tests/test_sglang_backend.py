@@ -261,3 +261,36 @@ def test_real_sglang_matches_hf(tmp_path):
                               dataclasses.replace(config, generation_backend="hf", sglang_attention_backend=None),
                               seconds, {5: "death"})
     _agree(hf, sglang, len(prompts) * n_samples)
+
+
+def test_chunks_stop_a_future_at_its_horizon_with_the_same_context():
+    """Chunked calls check the horizon between chunks (fewer tokens generated past it) and see the context one call
+    per attempt sees: the attempt's starting window plus what the attempt has generated so far."""
+    seconds = np.zeros(8)
+    seconds[2] = 3600.0  # an hour a token: the fifth passes the 4.5-hour horizon
+    prompt = list(range(1, 8)) * 9
+    whole = _config(max_new_tokens=8, max_attempts=2, n_samples=1, horizon_days=4.5 / 24, generation_chunk_tokens=None)
+    chunked = dataclasses.replace(whole, generation_chunk_tokens=3)
+    one, three = _ScriptEngine([2], context=64), _ScriptEngine([2], context=64)
+    ((a,),) = _sglang.generate_many(one, [prompt], [7], whole, seconds, {5: "death"})
+    ((b,),) = _sglang.generate_many(three, [prompt], [7], chunked, seconds, {5: "death"})
+    assert a == b == ([2] * 5, "horizon")
+    assert [p["max_new_tokens"] for _, ps in one.calls for p in ps] == [8]  # 8 generated, 3 of them past the horizon
+    assert [p["max_new_tokens"] for _, ps in three.calls for p in ps] == [3, 3]  # stopped after the second chunk
+    window = 64 - 8 - 1
+    (first, p0), (second, p1) = three.calls
+    assert first == [prompt[-window:]] and second == [prompt[-window:] + [2, 2, 2]]
+    assert p0[0]["sampling_seed"] == _sglang.future_seed(7, 0, 0)
+    assert p1[0]["sampling_seed"] == _sglang.future_seed(7, 0, "0.1")
+
+
+def test_chunks_spend_the_same_budget_and_restart_the_window_each_attempt():
+    config = _config(max_new_tokens=4, max_attempts=2, n_samples=1, horizon_days=10.0, generation_chunk_tokens=3)
+    engine = _ScriptEngine([1], context=config.generation_context)
+    ((future,),) = _sglang.generate_many(engine, [[9] * 70], [0], config, np.zeros(10), {5: "death"})
+    assert future == ([1] * 8, "token_budget")
+    assert [p["max_new_tokens"] for _, ps in engine.calls for p in ps] == [3, 1, 3, 1]
+    window = config.generation_context - 4 - 1
+    assert engine.calls[2][0] == [([9] * 70 + [1] * 4)[-window:]]
+    with pytest.raises(ValueError, match="generation_chunk_tokens"):
+        _config(generation_chunk_tokens=0)
