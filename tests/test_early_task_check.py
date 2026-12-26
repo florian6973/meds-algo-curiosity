@@ -1,6 +1,7 @@
 """The task check of predict_zero_shot_materialized, run by infer_trajectories before any generation when it is given
 the task files: same verdict in both steps, no model or engine touched on failure, unchanged futures on success."""
 
+import dataclasses
 import sys
 from datetime import datetime, timedelta
 
@@ -208,18 +209,20 @@ windows:
 
 
 def test_the_horizon_is_the_task_windows_reach(tmp_path):
-    from curiosity_meds.curiosity_meds import task_horizon_days, with_task_horizon
+    from curiosity_meds.curiosity_meds import (
+        task_generation_settings,
+        task_horizon_days,
+    )
 
     long = TaskExtractorConfig.load(_offset_task(tmp_path, 1825))
     assert task_horizon_days(long) == pytest.approx(1825)
     config = CuriosityConfig(horizon_days=365.0, max_attempts=5)
-    longer = with_task_horizon(config, long)
-    assert longer.horizon_days == pytest.approx(1825) and longer.max_attempts == 25  # same tokens per day
+    settings = task_generation_settings(config, long)
+    assert settings["horizon_days"] == pytest.approx(1825) and settings["max_attempts"] == 25  # same tokens per day
     short = TaskExtractorConfig.load(_offset_task(tmp_path, 90))
     assert task_horizon_days(short) == pytest.approx(90)
-    assert with_task_horizon(config, short) is config  # a shorter task keeps the configured horizon
-    off = CuriosityConfig(horizon_days=365.0, horizon_from_task=False)
-    assert with_task_horizon(off, long) is off
+    assert task_generation_settings(config, short) == {}  # a shorter task keeps the configured horizon
+    assert task_generation_settings(CuriosityConfig(horizon_days=365.0, horizon_from_task=False), long) == {}
 
 
 def test_an_event_bound_task_keeps_the_configured_horizon():
@@ -231,3 +234,41 @@ def test_an_event_bound_task_keeps_the_configured_horizon():
 
 def _load_fixture_task():
     return TaskExtractorConfig.load(TASK_FILE, PREDICATES_FILE)
+
+
+FIXED_HORIZON_TASK = """predicates:
+  icu_admission: ???
+  icu_discharge: ???
+  death:
+    code: { regex: "MEDS_DEATH.*" }
+trigger: icu_admission
+windows:
+  input:
+    start: null
+    end: trigger + 24h
+    start_inclusive: True
+    end_inclusive: True
+    index_timestamp: end
+  target:
+    start: input.end
+    end: start + 2d
+    start_inclusive: False
+    end_inclusive: True
+    label: death
+"""
+
+
+def test_a_pretrained_model_generates_to_the_task_horizon_through_the_repository(tmp_path):
+    """Regression (0.1.11): the task horizon changed the algorithm's configuration, so ``infer_trajectories`` refused
+    the pretrained model ("Fitted algorithm/configuration mismatch"). It now applies to generation only."""
+    import json
+
+    from .e2e import run_e2e
+
+    task = tmp_path / "fixed_horizon.yaml"
+    task.write_text(FIXED_HORIZON_TASK)
+    config = dataclasses.replace(TEST_CONFIG, horizon_days=1.0)
+    result = run_e2e(tmp_path / "run", profile="zero_shot_materialized", config=config, infer_task_criteria_file=task)
+    payload = json.loads((result.artifacts["infer_trajectories"] / "payload.json").read_text())
+    assert payload["horizon_days"] == pytest.approx(2.0)
+    assert payload["max_attempts"] == 2 * TEST_CONFIG.max_attempts

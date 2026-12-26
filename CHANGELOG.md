@@ -1,5 +1,13 @@
 # Changes
 
+## 0.1.12 (2026-12-26)
+
+- Fix 0.1.11's task horizon: it changed the algorithm's configuration (`horizon_days`, `max_attempts`), so
+  `infer_trajectories` given the task files refused the pretrained model ("Fitted algorithm/configuration mismatch").
+  The task horizon now applies to generation only (`Curiosity.generation_settings`); the configuration stays the
+  one recorded with the pretrained model, and the trajectories' `payload.json` records the horizon and attempts used.
+  Regression test: generation through the repository with a fixed-horizon task and a pretrained model.
+
 ## 0.1.11 (2026-12-26)
 
 - Futures are generated to the task's horizon (`horizon_from_task`, default true). When `infer_trajectories` is
